@@ -773,3 +773,58 @@ function findNearbyNumber(rows, r, c) {
   }
   return null;
 }
+
+/* ============================================================
+   רשימת כתובות דוא"ל מודבקת → אנשי צוות
+   ============================================================ */
+
+const EMAIL_RE = /[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+
+/** "dana.cohen" / "dana_cohen" / "dcohen" → "Dana Cohen" / "Dcohen" — ניחוש בלבד, ניתן לעריכה */
+export function nameFromEmail(email) {
+  const local = String(email || '').split('@')[0].replace(/\+.*$/, '').replace(/\d+/g, ' ');
+  return local.split(/[._\-\s]+/).filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ');
+}
+
+/**
+ * טקסט חופשי (שורת "אל:" מ-Outlook, רשימה מופרדת בפסיק/נקודה-פסיק/שורות, טבלה מאקסל)
+ * → [{ email, name, guessed }]. שם מפורש (`Dana Cohen <dana@x>`, `dana@x (Dana Cohen)`) גובר על ניחוש.
+ * כפילויות לפי כתובת (ללא רגישות לרישיות) מוסרות.
+ */
+export function parseEmailList(text) {
+  const src = String(text || '');
+  const out = [];
+  const seen = new Set();
+  const re = new RegExp(EMAIL_RE.source, 'g');
+  let m;
+  let prevEnd = 0;
+  while ((m = re.exec(src))) {
+    const email = m[0].replace(/^[.'-]+|[.'-]+$/g, '');
+    const lower = email.toLowerCase();
+    const start = m.index;
+    const end = start + m[0].length;
+    // שם לפני הכתובת: מה שבין המפריד הקודם לבין "<" (פורמט Outlook)
+    let name = '';
+    const before = src.slice(prevEnd, start);
+    if (/<\s*$/.test(before)) {
+      const seg = before.replace(/<\s*$/, '').split(/[;\n\r\t]|,(?![^"]*"\s*<)/);
+      name = seg[seg.length - 1] || '';
+      // "Cohen, Dana" <x> — פסיק בתוך שם מצוטט
+      const quoted = before.match(/"([^"]+)"\s*<\s*$/);
+      if (quoted) name = quoted[1];
+    }
+    // שם אחרי הכתובת בסוגריים: dana@x (Dana Cohen)
+    let tailEnd = end;
+    const after = src.slice(end).match(/^\s*>?\s*\(([^)]+)\)/);
+    if (!name && after) { name = after[1]; tailEnd = end + after[0].length; }
+    const close = src.slice(tailEnd).match(/^\s*>/);
+    prevEnd = close ? tailEnd + close[0].length : tailEnd;
+    name = personDisplay(name.replace(/["'<>]/g, '').replace(/^[\s,;:]+|[\s,;:]+$/g, ''));
+    if (name.includes('@')) name = '';
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    out.push({ email, name: name || nameFromEmail(email), guessed: !name });
+  }
+  return out;
+}

@@ -17,7 +17,7 @@ import { downloadWorkbook, buildWorkbook } from './xlsx-write.js';
 import { pdfToSheets, isPdf } from './pdf-table.js';
 import {
   detectHeaderRow, guessMapping, parseBudgetSheet, collectPeople,
-  rowsToProgress, sheetBody, personKey, fuzzyPersonMatch, pickBestSheet,
+  rowsToProgress, sheetBody, personKey, fuzzyPersonMatch, pickBestSheet, parseEmailList,
   guessContactMapping, rowsToContacts, CONTACT_FIELDS,
   splitByMatter, matchMatterToDeal, parseMatterLabel,
 } from './importer.js';
@@ -957,6 +957,9 @@ async function onClick(e) {
 
     case 'import-people':
       return pickFile((file) => startPeopleImport(file));
+
+    case 'import-emails':
+      return startEmailsImport();
 
     case 'set-team-sort':
       return setTeamSort(target.dataset.sort);
@@ -3000,6 +3003,103 @@ function openDealContactsModal() {
   const cancel = btn('ביטול');
   cancel.addEventListener('click', closeModal);
   openModal({ title: 'ייצוא אנשי קשר של העסקה', body, actions: [go, cancel], wide: true });
+}
+
+/** הוספה מרשימת מיילים — הדבקה, השלמת שם/דרגה/צוות, ויצירה דרך אותו מנגנון של ייבוא אנשי הקשר (כולל ביטול) */
+function startEmailsImport() {
+  const uniq = (list) => [...new Set(list.map((v) => String(v || '').trim()).filter(Boolean))];
+  const cards = [store.defaultRateCard(), ...store.cache.rateCards].filter(Boolean);
+  const people = () => store.peopleList({ includeInactive: true });
+  const ranks = uniq([...cards.flatMap((c) => c.roles.map((r) => r.name)), ...people().map((p) => p.title)]);
+  const teams = uniq([...people().map((p) => p.defaultTeamName), ...store.cache.teams.map((t) => t.name)])
+    .sort((a, b) => a.localeCompare(b, 'he'));
+
+  const form = ui.renderEmailsImportForm({ ranks, teams });
+  const box = form.querySelector('[data-em-rows]');
+  const text = form.querySelector('[data-em-text]');
+  let rows = [];
+
+  // התאמה לספרייה: קודם לפי כתובת (חד-משמעי), אחר כך לפי שם
+  const classify = (r) => {
+    const byEmail = people().find((p) => p.email && p.email.toLowerCase() === r.email.toLowerCase());
+    const byName = byEmail ? null : store.findPersonByName(r.name);
+    const match = byEmail || byName;
+    const status = byEmail ? 'email' : byName ? 'name' : 'create';
+    const action = r.status === status && r.action ? r.action : { create: 'create', email: 'skip', name: 'update' }[status];
+    const name = byEmail && r.guessed ? byEmail.name : r.name;
+    return { ...r, name, guessed: r.guessed && !byEmail, match, status, action, title: r.title || match?.title || '', team: r.team || match?.defaultTeamName || '' };
+  };
+  const draw = () => ui.renderEmailsImportRows(box, rows);
+
+  text.addEventListener('input', () => {
+    const prev = new Map(rows.map((r) => [r.email.toLowerCase(), r]));
+    rows = parseEmailList(text.value).map((p) => {
+      const old = prev.get(p.email.toLowerCase());
+      return classify(old || { ...p, title: '', team: '', picked: true });
+    });
+    draw();
+  });
+  form.addEventListener('input', (e) => {
+    const n = e.target;
+    if (!n.dataset.em || n.dataset.em === 'action') return;
+    const r = rows[Number(n.dataset.i)];
+    if (!r) return;
+    r[n.dataset.em] = n.value;
+    if (n.dataset.em === 'name') { r.guessed = false; n.classList.remove('is-guess'); }
+  });
+  form.addEventListener('change', (e) => {
+    const n = e.target;
+    if (n.dataset.em === 'action') { rows[Number(n.dataset.i)].action = n.value; return; }
+    if (n.dataset.em === 'name') {
+      // מחדשים את הטבלה רק אם השם החדש שינה את ההתאמה — אחרת המיקוד נשמר במעבר בטאב
+      const i = Number(n.dataset.i); const was = rows[i].status;
+      rows[i] = classify(rows[i]);
+      return rows[i].status !== was ? draw() : undefined;
+    }
+    if (n.dataset.emPick !== undefined) { rows[Number(n.dataset.emPick)].picked = n.checked; return draw(); }
+    if (n.dataset.emPickAll) { rows.forEach((r) => { r.picked = n.checked; }); return draw(); }
+  });
+  form.addEventListener('click', (e) => {
+    if (!e.target.closest('[data-em-apply]')) return;
+    const title = form.querySelector('[data-em-bulk="title"]')?.value.trim();
+    const team = form.querySelector('[data-em-bulk="team"]')?.value.trim();
+    if (!title && !team) return ui.toast('בחר דרגה או צוות להחלה', 'error');
+    const picked = rows.filter((r) => r.picked);
+    if (!picked.length) return ui.toast('לא סומנו שורות', 'error');
+    for (const r of picked) { if (title) r.title = title; if (team) r.team = team; }
+    draw();
+  });
+  form.addEventListener('submit', (e) => e.preventDefault());
+  draw();
+
+  const apply = btn('הוסף לספרייה', { primary: true, iconName: 'check' });
+  apply.addEventListener('click', async () => {
+    const todo = rows.filter((r) => r.action !== 'skip');
+    if (!todo.length) return ui.toast(rows.length ? 'כל השורות מסומנות "דלג"' : 'לא זוהו כתובות', 'error');
+    if (todo.some((r) => r.action === 'create' && !String(r.name).trim())) return ui.toast('לכל איש צוות חדש נדרש שם', 'error');
+    const decisions = todo.map((r) => ({
+      action: r.action,
+      personId: r.action === 'update' ? r.match?.id || '' : '',
+      fillEmptyOnly: true,
+      contact: {
+        // בעדכון — שם הרשומה הקיימת, כדי שניחוש מהכתובת לא יישמר ככתיב נוסף
+        name: r.action === 'update' && r.match ? r.match.name : String(r.name).trim(),
+        title: r.title.trim(), defaultTeamName: r.team.trim(), email: r.email, phone: '',
+      },
+    }));
+    const res = await store.applyContactsImport(decisions);
+    closeModal();
+    render();
+    ui.undoToast(`נוספו ${res.created} אנשי צוות${res.updated ? ` · ${res.updated} עודכנו` : ''}`, async () => {
+      await store.restorePeople(res.before);
+      ui.toast('ההוספה בוטלה');
+      render();
+    }, 10);
+  });
+  const cancel = btn('ביטול');
+  cancel.addEventListener('click', closeModal);
+  openModal({ title: 'הוספת אנשי צוות מרשימת מיילים', body: form, actions: [apply, cancel], wide: true });
+  text.focus();
 }
 
 async function startPeopleImport(file) {

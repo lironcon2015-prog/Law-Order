@@ -691,6 +691,12 @@ input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var
   background: transparent; border: 1px solid transparent; color: var(--text); font-size: 14px;
 }
 .qinput::placeholder { color: transparent; }
+/* הוספה מרשימת מיילים */
+.em-paste { direction: ltr; text-align: left; font-size: 13.5px; }
+.em-email { white-space: nowrap; }
+.em-bulk { gap: 8px; flex-wrap: wrap; margin-block: 4px 8px; }
+.em-bulk .input { width: 160px; }
+.qinput.is-guess { font-style: italic; color: var(--text-2); border-bottom: 1px dashed var(--line-strong); }
 .qinput:hover { border-color: var(--line-strong); background: var(--surface); }
 .qinput:hover::placeholder, .qinput:focus::placeholder { color: var(--text-4); }
 .qinput:focus { outline: none; border-color: var(--accent); background: var(--surface); box-shadow: var(--focus-ring); }

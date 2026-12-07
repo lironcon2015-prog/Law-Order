@@ -147,6 +147,7 @@ export function renderPeopleView(root, { people, usageOf, dupes = [] }) {
       menu({
         label: 'אקסל', iconName: 'file', items: [
           { label: 'ייבוא אנשי קשר מאקסל', action: 'import-people', icon: 'upload' },
+          { label: 'הוספה מרשימת מיילים', action: 'import-emails', icon: 'plus' },
           { label: 'הורדת תבנית לייבוא', action: 'people-template', icon: 'download' },
           '-',
           { label: 'ייצוא המסומנים (או כולם)', action: 'export-people', icon: 'download' },
@@ -365,6 +366,65 @@ export function renderContactsImportPreview({ rows, header, mapping, fileName, s
     })),
   ])));
   return form;
+}
+
+/**
+ * הוספה מרשימת מיילים: תיבת הדבקה למעלה, וטבלת השלמה (שם · דרגה · צוות) שמתעדכנת תוך כדי הקלדה.
+ * הדרגה והצוות — טקסט חופשי עם הצעות (datalist), כמו בטופס איש הצוות.
+ */
+export function renderEmailsImportForm({ ranks = [], teams = [] }) {
+  const form = el('form', { class: 'modal-form', id: 'emails-import-form' }, [
+    el('p', { class: 'modal-text', text: 'הדבק כתובות דוא"ל — מופרדות בפסיק, בנקודה-פסיק או בשורות, או שורת "אל:" שהועתקה מ-Outlook (השמות יילקחו ממנה).' }),
+    el('textarea', { class: 'input ltr em-paste', rows: '4', dataset: { emText: '1' }, placeholder: 'Dana Cohen <dana.cohen@firm.co.il>; moshe.levi@firm.co.il', 'aria-label': 'רשימת כתובות' }),
+    el('datalist', { id: 'em-ranks' }, ranks.map((r) => el('option', { value: r }))),
+    el('datalist', { id: 'em-teams' }, teams.map((t) => el('option', { value: t }))),
+    el('div', { class: 'em-rows', dataset: { emRows: '1' } }),
+  ]);
+  return form;
+}
+
+export function renderEmailsImportRows(box, rows) {
+  box.replaceChildren();
+  if (!rows.length) {
+    box.append(el('p', { class: 'field__hint', text: 'לא זוהו כתובות עדיין.' }));
+    return;
+  }
+  const STATUS = {
+    create: { label: 'חדש', tone: 'ok' },
+    email: { label: 'קיים · אותה כתובת', tone: 'muted' },
+    name: { label: 'קיים · לפי שם', tone: 'info' },
+  };
+  const OPTIONS = {
+    create: [['create', 'צור'], ['skip', 'דלג']],
+    email: [['skip', 'דלג'], ['update', 'השלם חסרים']],
+    name: [['update', 'הוסף כתובת'], ['create', 'צור רשומה נפרדת'], ['skip', 'דלג']],
+  };
+  const fresh = rows.filter((r) => r.status === 'create').length;
+  box.append(
+    el('p', { class: 'field__hint', text: `${rows.length} כתובות · ${fresh} חדשות${rows.length - fresh ? ` · ${rows.length - fresh} כבר בספרייה` : ''}. שם שנוחש מהכתובת מסומן — כדאי לבדוק אותו.` }),
+    el('div', { class: 'toolbar em-bulk' }, [
+      el('span', { class: 'strong', text: 'למסומנים:' }),
+      el('input', { class: 'input input--sm', list: 'em-ranks', placeholder: 'דרגה', dataset: { emBulk: 'title' }, 'aria-label': 'דרגה למסומנים' }),
+      el('input', { class: 'input input--sm', list: 'em-teams', placeholder: 'צוות', dataset: { emBulk: 'team' }, 'aria-label': 'צוות למסומנים' }),
+      el('button', { class: 'btn btn--sm', type: 'button', dataset: { emApply: '1' } }, ['החל']),
+    ]),
+  );
+  box.append(el('div', { class: 'tbl-scroll' }, el('table', { class: 'tbl tbl--compact' }, [
+    el('thead', {}, el('tr', {}, [
+      el('th', { class: 'c-pick' }, [el('input', { type: 'checkbox', dataset: { emPickAll: '1' }, checked: rows.every((r) => r.picked) ? 'checked' : null, 'aria-label': 'סימון הכל' })]),
+      ...['שם', 'דוא"ל', 'סטטוס', 'דרגה', 'צוות', 'פעולה'].map((t) => el('th', { text: t })),
+    ])),
+    el('tbody', {}, rows.map((r, i) => el('tr', {}, [
+      el('td', { class: 'c-pick' }, [el('input', { type: 'checkbox', checked: r.picked ? 'checked' : null, dataset: { emPick: String(i) }, 'aria-label': `סימון ${r.email}` })]),
+      el('td', {}, [el('input', { class: `qinput${r.guessed ? ' is-guess' : ''}`, value: r.name, title: r.guessed ? 'נוחש מהכתובת' : null, dataset: { em: 'name', i: String(i) }, 'aria-label': 'שם' })]),
+      el('td', { class: 'ltr muted em-email', text: r.email }),
+      el('td', {}, [el('span', { class: `pill pill--${STATUS[r.status].tone}`, text: STATUS[r.status].label, title: r.match ? r.match.name : null })]),
+      el('td', {}, [el('input', { class: 'qinput', list: 'em-ranks', value: r.title, dataset: { em: 'title', i: String(i) }, 'aria-label': 'דרגה' })]),
+      el('td', {}, [el('input', { class: 'qinput', list: 'em-teams', value: r.team, dataset: { em: 'team', i: String(i) }, 'aria-label': 'צוות' })]),
+      el('td', {}, [el('select', { class: 'select select--sm', dataset: { em: 'action', i: String(i) } },
+        OPTIONS[r.status].map(([v, label]) => el('option', { value: v, text: label, selected: v === r.action ? 'selected' : null })))]),
+    ]))),
+  ])));
 }
 
 /* ============================================================
