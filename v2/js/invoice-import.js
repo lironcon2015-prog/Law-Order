@@ -369,7 +369,10 @@ export function feeAmountFromRows(lines) {
   let sum = 0, found = false;
   for (const raw of lines) {
     const line = normQuotes(raw);
+    // אחרי שורות הסיכום מתחיל הנספח (פירוט שעות): כל שורה בו מסומנת "שכ"ט" אבל היא רישום שעות
+    if (/סה"כ\s*(?:לתשלום|החשבון)/.test(line)) break;
     if (!/שכ"ט|שכר\s*טרחה/.test(line)) continue;
+    if (DATE_RE.test(line)) continue;
     if (/סה"כ|הוצאות|להלן/.test(line)) continue;
     const nums = amountsInLine(line);
     if (!nums.length) continue;
@@ -392,8 +395,11 @@ function labeledText(lines, labelRe) {
  * חילוץ כל שדות החשבונית מקבוצת שורות (חשבונית אחת, יכולה להשתרע על כמה עמודים).
  * ctx = { clients, cases, defaultYear }. מחזיר אובייקט שדות מובנה.
  */
-export function extractInvoiceFields(lines, ctx) {
+export function extractInvoiceFields(allLines, ctx) {
   const { clients = [], cases = [], defaultYear = new Date().getFullYear() } = ctx || {};
+  // שורות-סימון מקריאת טבלת הסיכום לפי עמודות (parsePdf) — לא טקסט של החשבונית
+  const marks = allLines.filter((l) => String(l).startsWith(TABLE_MARK));
+  const lines = allLines.filter((l) => !String(l).startsWith(TABLE_MARK));
 
   // מספר חשבונית
   let invoiceNo = null;
@@ -449,7 +455,11 @@ export function extractInvoiceFields(lines, ctx) {
   const vat = labeledAmount(lines, /סה"כ\s*מע"מ|מע"מ\s*\)?\s*1[78]\s*%/);
   const amountTotal = labeledAmount(lines, /סה"כ\s*לתשלום|סה"כ\s*החשבון/);
   const exempt = labeledAmount(lines, /סה"כ\s*פטור\s*ממע"מ/);
-  const feeAmount = feeAmountFromRows(lines);
+  const tableFee = marks.reduce((acc, l) => {
+    const m = /fee=(-?[\d.]+)/.exec(l);
+    return m ? (acc ?? 0) + parseFloat(m[1]) : acc;
+  }, null);
+  const feeAmount = tableFee != null ? Math.round(tableFee * 100) / 100 : feeAmountFromRows(lines);
   // הוצאות שהוחרגו = כל מה שלפני מע"מ (חייב + פטור) פחות שכר הטרחה
   const expenses = feeAmount != null && amountBeforeVat != null
     ? Math.max(0, Math.round(((amountBeforeVat + (exempt || 0)) - feeAmount) * 100) / 100) : null;
@@ -585,6 +595,47 @@ export function classifyPdfDocument(pages, ctx) {
   return candidates;
 }
 
+/* ============================================================ טבלת הסיכום לפי עמודות ============================================================ */
+export const TABLE_MARK = '\u0000TBL ';
+
+/**
+ * קורא את טבלת הסיכום של חשבונית לפי מיקום על הדף: עמודת "סכום לפני מע"מ" מזוהה לפי הכותרת,
+ * וכל סכום שמתחתיה הוא שורה. סיווג השורה לפי כל הטקסט שבגובה שלה — כולל תאים שנשברו לכמה
+ * שורות ("שכר" מעל הסכומים, "טרחה" מתחתם), שבקריאה שורה-שורה מאבדים את התווית.
+ * "הוצאות" → הוצאה · "סה"כ" → שורת סיכום (סוגרת את הטבלה) · אחרת → שכר טרחה.
+ * @param items [{x, y, w, str}] של עמוד אחד
+ * @returns [{y, fee, expenses}] — טבלה לכל כותרת שנמצאה
+ */
+export function readSummaryTables(items) {
+  const cx = (it) => it.x + (it.w || 0) / 2;
+  const isAmount = (it) => /^-?₪?\s*-?\d[\d,]*(?:\.\d+)?$/.test(it.str.trim().replace(/\s+/g, ''));
+  const headers = items.filter((it) => /סכום\s*לפני\s*מע["”״]מ/.test(it.str));
+  const out = [];
+  for (const head of headers) {
+    // כל כותרות העמודות באותה שורה — כדי לשייך סכום לעמודה הקרובה אליו
+    const cols = items.filter((it) => Math.abs(it.y - head.y) < 2 && !isAmount(it));
+    const below = items.filter((it) => it.y < head.y - 1);
+    const nextHead = headers.filter((h) => h.y < head.y - 1).sort((a, b) => b.y - a.y)[0];
+    const floor = nextHead ? nextHead.y : -Infinity;
+    const vals = below.filter((it) => it.y > floor && isAmount(it)
+      && cols.reduce((best, c) => (Math.abs(cx(c) - cx(it)) < Math.abs(cx(best) - cx(it)) ? c : best), cols[0]) === head)
+      .sort((a, b) => b.y - a.y);
+    if (!vals.length) continue;
+    let fee = 0, expenses = 0, found = false;
+    for (let i = 0; i < vals.length; i++) {
+      const top = i === 0 ? head.y - 1 : (vals[i - 1].y + vals[i].y) / 2;
+      const bottom = i === vals.length - 1 ? Math.max(floor, vals[i].y - 14) : (vals[i].y + vals[i + 1].y) / 2;
+      const text = normQuotes(below.filter((it) => it.y <= top && it.y > bottom && !isAmount(it)).map((it) => it.str).join(' '));
+      if (/סה"כ/.test(text)) break;
+      const n = parseAmount(vals[i].str.replace(/₪/g, '').trim());
+      if (n == null) continue;
+      if (/הוצאות|הוצאה/.test(text)) expenses += n; else { fee += n; found = true; }
+    }
+    out.push({ y: head.y, fee: found ? Math.round(fee * 100) / 100 : null, expenses: Math.round(expenses * 100) / 100 });
+  }
+  return out;
+}
+
 /* ============================================================ קריאת קבצים (דפדפן) ============================================================ */
 export function detectKind(file) {
   const name = (file.name || '').toLowerCase();
@@ -629,7 +680,7 @@ async function parsePdf(file, ctx) {
     // קיבוץ פריטי טקסט לשורות לפי Y — בסבולת של חצי גובה שורה: תא סכום בטבלה יושב לעיתים מעט
     // מעל/מתחת לתווית שלו, ובקיבוץ מדויק הם נפרדים לשתי שורות. מיון פנימי לפי X
     const items = content.items.filter((it) => it.str && it.str.trim())
-      .map((it) => ({ x: it.transform[4], y: it.transform[5], h: Math.abs(it.height || it.transform[3]) || 10, str: it.str }))
+      .map((it) => ({ x: it.transform[4], y: it.transform[5], w: it.width || 0, h: Math.abs(it.height || it.transform[3]) || 10, str: it.str }))
       .sort((a, b) => b.y - a.y);
     const rows = [];
     for (const it of items) {
@@ -637,7 +688,13 @@ async function parsePdf(file, ctx) {
       if (row && Math.abs(row.y - it.y) <= Math.max(3, Math.min(row.h, it.h) * 0.55)) row.items.push(it);
       else rows.push({ y: it.y, h: it.h, items: [it] });
     }
-    const lines = rows.map((r) => r.items.sort((a, b) => a.x - b.x).map((i) => i.str).join(' ').trim());
+    const lines = [];
+    const tables = readSummaryTables(items);
+    for (const r of rows) {
+      // סימון הטבלה נכנס במקום הכותרת שלה — כך הוא נשאר בתוך החשבונית הנכונה בקובץ עם כמה חשבוניות
+      for (const t of tables) if (t.fee != null && Math.abs(t.y - r.y) < 2) lines.push(`${TABLE_MARK}fee=${t.fee} exp=${t.expenses}`);
+      lines.push(r.items.sort((a, b) => a.x - b.x).map((i) => i.str).join(' ').trim());
+    }
     pages.push(lines);
   }
   return classifyPdfDocument(pages, ctx);
