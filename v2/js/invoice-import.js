@@ -303,24 +303,59 @@ const INVOICE_ANCHOR_RE = /(?:חשבון\s*עסקה|חשבונית(?:\s*מס['׳
 // pdf.js מפיק לעיתים גרשיים "מסולסלים" (”“) — מנרמלים לגרש ישר כדי שתוויות עבריות יזוהו
 function normQuotes(s) { return String(s).replace(/[”“״]/g, '"').replace(/[’‘׳]/g, "'"); }
 
-function amountsInLine(line) {
+// בשורת תווית ("סה"כ לפני מע"מ 10000") גם מספר שלם בלי פסיק נחשב סכום — שם אין מספרים אחרים
+const LOOSE_AMOUNT_RE = new RegExp(`${AMOUNT_RE.source}|(?<![\\d.,/])\\d{3,9}(?![\\d,/]|\\.\\d)`, 'g');
+
+/**
+ * סכומים בשורה. pdf.js מפרק לעיתים מספר לכמה פריטי טקסט, והחיבור ברווח יוצר "10, 000.00" —
+ * מאחים לפני הזיהוי. תאריכים ואחוזים מוסרים כדי שלא ייקראו כסכום.
+ */
+function amountsInLine(line, loose = false) {
   const out = [];
-  for (const m of normQuotes(line).matchAll(AMOUNT_RE)) {
+  const text = normQuotes(line)
+    .replace(/(\d)\s*,\s+(?=\d{3}\b)/g, '$1,')
+    .replace(/(\d)\s+\.(?=\d{2}\b)/g, '$1.')
+    .replace(new RegExp(DATE_RE.source, 'g'), ' ')
+    .replace(/\d+(?:\.\d+)?\s*%/g, ' ');
+  for (const m of text.matchAll(loose ? LOOSE_AMOUNT_RE : AMOUNT_RE)) {
     const n = parseAmount(m[0].replace('₪', '').trim());
     if (n != null && n > 0 && n < 100000000) out.push(n);
   }
   return out;
 }
 
-/** הסכום (הגדול) בשורה הראשונה שמכילה את התווית */
+/**
+ * הסכום (הגדול) בשורה הראשונה שמכילה את התווית. כשהסכום יושב בטבלה בגובה מעט שונה מהתווית,
+ * pdf.js מוציא אותו בשורה נפרדת — לכן נבדקות גם שתי השורות הבאות, אם יש בהן רק מספרים.
+ */
 function labeledAmount(lines, labelRe) {
-  for (const line of lines) {
-    if (labelRe.test(normQuotes(line))) {
-      const nums = amountsInLine(line);
-      if (nums.length) return Math.max(...nums);
+  for (let i = 0; i < lines.length; i++) {
+    if (!labelRe.test(normQuotes(lines[i]))) continue;
+    const nums = amountsInLine(lines[i], true);
+    if (nums.length) return Math.max(...nums);
+    for (const next of lines.slice(i + 1, i + 3)) {
+      if (/[א-תA-Za-z]{2,}/.test(next.replace(/ש["״׳']?ח/g, ''))) break;
+      const n2 = amountsInLine(next, true);
+      if (n2.length) return Math.max(...n2);
     }
   }
   return null;
+}
+
+/**
+ * הסכום לפני מע"מ בשורת שכ"ט. שורה מלאה = [לפני, מע"מ, כולל]: זה שיש לו בשורה "בן זוג" גדול
+ * ממנו ביחס 1.17/1.18 (מע"מ). בלי יחס כזה (שכ"ט פטור, או שעות × תעריף = סכום) — הגדול.
+ */
+function feeBeforeVat(nums) {
+  const near = (a, b) => Math.abs(a - b) <= Math.max(1, b * 0.002);
+  const pairs = nums.filter((x) => nums.some((y) => y > x && (near(y, x * 1.18) || near(y, x * 1.17))));
+  if (pairs.length) return Math.max(...pairs);
+  // התא "לפני מע"מ" נפל לשורה אחרת — נשארו מע"מ וכולל: לפני = כולל − מע"מ
+  for (const t of [...nums].sort((a, b) => b - a)) {
+    const v = nums.find((x) => x < t && (near(x, (t * 18) / 118) || near(x, (t * 17) / 117)));
+    if (v != null) return Math.round((t - v) * 100) / 100;
+  }
+  return Math.max(...nums);
 }
 
 /**
@@ -336,10 +371,9 @@ export function feeAmountFromRows(lines) {
     const line = normQuotes(raw);
     if (!/שכ"ט|שכר\s*טרחה/.test(line)) continue;
     if (/סה"כ|הוצאות|להלן/.test(line)) continue;
-    const nums = amountsInLine(line).sort((a, b) => b - a);
+    const nums = amountsInLine(line);
     if (!nums.length) continue;
-    // [כולל, לפני, מע"מ] → לפני = השני. שכ"ט פטור (מע"מ 0 לא נקלט) → [כולל=לפני, לפני] → אותו ערך
-    sum += nums.length >= 2 ? nums[1] : nums[0];
+    sum += feeBeforeVat(nums);
     found = true;
   }
   return found ? Math.round(sum * 100) / 100 : null;
@@ -592,17 +626,18 @@ async function parsePdf(file, ctx) {
   for (let p = 1; p <= doc.numPages; p++) {
     const page = await doc.getPage(p);
     const content = await page.getTextContent();
-    // קיבוץ פריטי טקסט לשורות לפי קואורדינטת Y, מיון פנימי לפי X
-    const byY = new Map();
-    for (const item of content.items) {
-      if (!item.str || !item.str.trim()) continue;
-      const y = Math.round(item.transform[5]);
-      if (!byY.has(y)) byY.set(y, []);
-      byY.get(y).push({ x: item.transform[4], str: item.str });
+    // קיבוץ פריטי טקסט לשורות לפי Y — בסבולת של חצי גובה שורה: תא סכום בטבלה יושב לעיתים מעט
+    // מעל/מתחת לתווית שלו, ובקיבוץ מדויק הם נפרדים לשתי שורות. מיון פנימי לפי X
+    const items = content.items.filter((it) => it.str && it.str.trim())
+      .map((it) => ({ x: it.transform[4], y: it.transform[5], h: Math.abs(it.height || it.transform[3]) || 10, str: it.str }))
+      .sort((a, b) => b.y - a.y);
+    const rows = [];
+    for (const it of items) {
+      const row = rows[rows.length - 1];
+      if (row && Math.abs(row.y - it.y) <= Math.max(3, Math.min(row.h, it.h) * 0.55)) row.items.push(it);
+      else rows.push({ y: it.y, h: it.h, items: [it] });
     }
-    const lines = [...byY.entries()]
-      .sort((a, b) => b[0] - a[0])
-      .map(([, items]) => items.sort((a, b) => a.x - b.x).map((i) => i.str).join(' ').trim());
+    const lines = rows.map((r) => r.items.sort((a, b) => a.x - b.x).map((i) => i.str).join(' ').trim());
     pages.push(lines);
   }
   return classifyPdfDocument(pages, ctx);
