@@ -1930,6 +1930,17 @@ async function startProgressImport(file) {
   const split = splitByMatter(sheets[sheetIndex].rows, headerRow, base.mapping);
   if (split.groups.length >= 2 || (split.groups.length && !inDeal)) return startMultiImport(base);
   if (!inDeal) return ui.toast('בחר עסקה תחילה — או העלה דוח מצרפי עם עמודת תיק / כותרות תיק', 'error');
+  // דוח של תיק אחד בתוך עסקה: התיק שבדוח קובע — לא העסקה שבמקרה פתוחה על המסך
+  if (split.groups.length === 1) {
+    const g = split.groups[0];
+    const hit = matchMatterToDeal(g.label, store.cache.deals, store.getSetting('matterMap', {}) || {});
+    if (hit && hit.dealId !== state.dealId) {
+      const here = store.getDeal(state.dealId)?.name || 'העסקה הפתוחה';
+      const there = store.getDeal(hit.dealId)?.name || '';
+      return startMultiImport(base, `הדוח הוא של תיק "${g.label}", שזוהה כעסקה "${there}" — לא "${here}" שפתוחה עכשיו. השעות ייקלטו לעסקה שבטבלה; אפשר לשנות לפני הקליטה.`);
+    }
+    base.matter = { key: g.key, label: g.label, how: hit ? hit.how : '' };
+  }
   startSingleImport(base);
 }
 
@@ -1946,8 +1957,8 @@ function startSingleImport(base) {
 
 /* ---------- דוח מצרפי: כמה עסקאות בקובץ אחד ---------- */
 
-function startMultiImport(base) {
-  importCtx = { mode: 'multi', ...base, matterMode: 'auto', parts: [], splitMode: 'none', unassigned: { rows: 0, hours: 0 } };
+function startMultiImport(base, notice = '') {
+  importCtx = { mode: 'multi', ...base, notice, matterMode: 'auto', parts: [], splitMode: 'none', unassigned: { rows: 0, hours: 0 } };
   rebuildParts();
   renderMultiImportModal();
 }
@@ -2119,6 +2130,7 @@ function renderMultiImportModal() {
     sheets: m.sheets, sheetIndex: m.sheetIndex, header, mapping: m.mapping,
     matterMode: m.matterMode, splitMode: m.splitMode, parts: m.parts, unassigned: m.unassigned,
     deals: store.cache.deals, cumulative: m.cumulative, sourceKind: m.sourceKind, overlap: m.overlap,
+    notice: m.notice || '',
   });
   const ready = m.parts.filter((p) => p.ctx && p.stats?.records);
   const save = btn(ready.length ? `קלוט ל-${ready.length} עסקאות` : 'קלוט', { primary: true, iconName: 'check' });
@@ -2171,7 +2183,7 @@ function renderMultiImportModal() {
   const cancel = btn('ביטול');
   cancel.addEventListener('click', closeModal);
   actions.push(cancel);
-  openModal({ title: `ייבוא דוח מצרפי · ${m.file.name}`, body, actions, wide: true });
+  openModal({ title: `${m.parts.length > 1 ? 'ייבוא דוח מצרפי' : 'ייבוא דוח'} · ${m.file.name}`, body, actions, wide: true });
 }
 
 /**
@@ -2457,6 +2469,7 @@ function renderProgressImportModal() {
     knownPeriods: store.billPeriodsOf(impDealId()),
     peopleMatch: importCtx.peopleMatch || {},
     sub: !!sub,
+    matter: sub ? null : importCtx.matter || null, dealName: snap.deal.name,
   });
 
   if (sub) {
@@ -2497,6 +2510,11 @@ function renderProgressImportModal() {
       }
       return ui.toast(res2.orphans ? `${res2.orphans} שורות לא שויכו — שייך את האנשים לשורות התקציב (סעיף 3)` : 'לא נמצאו בדוח שורות עם שעות', 'error');
     }
+    // תיק שלא זוהה ונקלט לעסקה הזו — נזכר, כדי שבפעם הבאה ייזוהה (וגם מעסקה אחרת יופנה לכאן)
+    if (ctx.matter && ctx.matter.how !== 'memory' && ctx.matter.how !== 'code') {
+      const map = { ...(store.getSetting('matterMap', {}) || {}), [ctx.matter.key]: impDealId() };
+      await store.setSetting('matterMap', map);
+    }
     closeModal();
     const extra = [
       res2.orphans ? `${res2.orphans} ללא שיוך` : '',
@@ -2511,7 +2529,7 @@ function renderProgressImportModal() {
   });
   const cancel = btn('ביטול');
   cancel.addEventListener('click', closeModal);
-  openModal({ title: `ייבוא דוח שעות · ${importCtx.file.name}`, body, actions: [block, save, cancel].filter(Boolean), wide: true });
+  openModal({ title: `ייבוא דוח שעות ← ${snap.deal.name} · ${importCtx.file.name}`, body, actions: [block, save, cancel].filter(Boolean), wide: true });
 }
 
 function exportReviewCSV() {

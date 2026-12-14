@@ -398,9 +398,18 @@ function step(n, title, { meta = null, aside = null, collapsible = false, open =
 export function renderProgressImportPreview({
   sheets, sheetIndex, headerRow, mapping, people, peopleAlloc, cumulative, sourceKind = 'import', teams, records,
   unmatched, skipped, duplicates = 0, dateRange = null, overlap = 'skip',
-  billPeriods = [], knownPeriods = [], peopleMatch = {}, sub = false,
+  billPeriods = [], knownPeriods = [], peopleMatch = {}, sub = false, matter = null, dealName = '',
 }) {
   const wrap = el('div', { class: 'import' });
+  // לאיזו עסקה נכנסות השעות — ומה הדוח עצמו אומר על התיק
+  if (!sub) {
+    const how = { memory: 'לפי שיוך קודם', code: 'לפי מספר התיק', name: 'לפי שם העסקה' }[matter?.how];
+    wrap.append(el('div', { class: `notice${matter && !how ? ' notice--warn' : ''}` }, [icon(matter && !how ? 'alert' : 'info'), el('span', {
+      text: !matter ? `השעות ייקלטו לעסקה "${dealName}". בדוח לא מצוין תיק.`
+        : how ? `הדוח הוא של תיק "${matter.label}" — תואם לעסקה "${dealName}" (${how}).`
+          : `הדוח הוא של תיק "${matter.label}", שלא הותאם לאף עסקה. השעות ייקלטו לעסקה הפתוחה "${dealName}" — ודא שזו העסקה הנכונה. השיוך ייזכר לדוחות הבאים.`,
+    })]));
+  }
   const sheet = sheets[sheetIndex] || {};
   const nums = sheet.pageNumbers || [];
 
@@ -574,9 +583,10 @@ const MATTER_HOW = {
 
 export function renderMultiImportPreview({
   sheets, sheetIndex, header, mapping, matterMode, splitMode, parts, unassigned, deals,
-  cumulative, sourceKind = 'import', overlap = 'skip',
+  cumulative, sourceKind = 'import', overlap = 'skip', notice = '',
 }) {
   const wrap = el('div', { class: 'import' });
+  if (notice) wrap.append(el('div', { class: 'notice notice--warn' }, [icon('alert'), el('span', { text: notice })]));
 
   /* ---- 1. המסמך ---- */
   const docBody = [];
