@@ -2,7 +2,7 @@
 
 ## ⚡ Skill פעיל אוטומטית
 **token-efficient-workflow** (`.claude/skills/token-efficient-workflow/SKILL.md`) — תמיד פעיל בפרויקט הזה.
-עקוב אחר ה-SKILL: חיפושים ממוקדים, view ranges, str_replace, silent completion, אפס filler.
+עקוב אחר ה-SKILL: חיפוש ממוקד לפני קריאה, קריאת טווחים (`offset`/`limit`), עריכה נקודתית ב-`Edit`, ובלי מילות מילוי.
 במקרה התנגשות עם החוקים בעברית למטה — חוקי הפרויקט קודמים.
 
 ## תפקיד
@@ -18,7 +18,7 @@
 - **בטיחות:** אל תמחק/תרפקטר קוד בלי ניתוח השפעה. אל תשנה מה שלא התבקשת — אם ראית בעיה אחרת, ציין בנפרד.
 
 ## ⚠️ Git — הוראת קבע (חובה, תמיד)
-- **בכל שינוי קוד: commit → push לענף העבודה `claude/ma-lawyer-crm-pwa-jqqhhv` → push (fast-forward) ל-`main`.**
+- **בכל שינוי קוד: commit → push לענף העבודה של הסשן → push (fast-forward) ל-`main`.**
   המשתמש רואה את האתר החי מ-`main` בלבד. אל תחכה לבקשה "מזג/פרסם" — עשה זאת תמיד.
 - אין צורך ב-Pull Request אלא אם התבקש מפורשות.
 - `.claude/settings.json` כבר מתיר `git push` כדי למנוע חסימות.
@@ -37,7 +37,7 @@
 ## ⚠️ Service Worker — חובה בכל שינוי app-shell
 האפליקציה PWA. **בכל commit שמשנה `index.html`/`css/*`/`js/*`** — העלה את `CACHE` ב-`sw.js`
 (`'lexledger-vN'` → `'lexledger-v(N+1)'`). ה-shell מוגש **network-first** ויש auto-reload ב-`controllerchange`
-(`registerSW` ב-`app.js`), אבל העלאת הגרסה מבטיחה הפעלה נקייה ומחיקת cache ישן. גרסה נוכחית: **v7**.
+(`registerSW` ב-`app.js`), אבל העלאת הגרסה מבטיחה הפעלה נקייה ומחיקת cache ישן. הגרסה הנוכחית — ב-`CACHE` שב-`sw.js` (לא מעתיקים אותה לכאן, כי היא מתיישנת).
 
 ## ⚠️ יישור מספרים ב-RTL — הוראת קבע (באג חוזר)
 האפליקציה RTL, אבל לכל תא מספרי יש `direction: ltr` (כדי שמטבע, סימן ומפריד אלפים
@@ -136,7 +136,7 @@ GitHub Pages מענף **main** → `lironcon2015-prog.github.io/Law-Order/` → 
 
 ## אימות
 - שרת מקומי: `python3 -m http.server 8765`.
-- Chromium מותקן: `/opt/pw-browsers/chromium-1194/chrome-linux/chrome` (`playwright-core`, `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`).
+- Chromium מותקן: `/opt/pw-browsers/chromium` (`playwright-core`, `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`).
 - בקונסול: `window.seedDemo()` לנתוני דמו, ואז לצלם/לבדוק (0 שגיאות קונסול). זרימת OAuth/Drive — אי אפשר לבדוק מהסביבה, רק אצל המשתמש.
 
 ## עדכון PROJECT_KNOWLEDGE.md
