@@ -1,12 +1,11 @@
-// ui-analysis.js — טאב הניתוח (מה שהיה "בקרה" + "תחקיר"): אריחי תכנון מול ביצוע, מסקנות לתמחור הבא,
-// ופילוח לפי צוות / דרגה / אדם / שורה. כל טבלה ביחידה שנבחרה; פירוק הפער והתעריפים — רק ב-₪.
+// ui-analysis.js — טאב הניתוח (מה שהיה "בקרה" + "תחקיר"): מסקנות לתמחור הבא,
+// ופילוח לפי צוות / דרגה / אדם / שורה. אריחי המדדים נמצאים רק בטאב התקציב. כל טבלה ביחידה שנבחרה; פירוק הפער והתעריפים — רק ב-₪.
 // במסך רחב הכרטיסים הקטנים יושבים בזוגות (שני טורים) והטבלאות ברוחב מלא.
 
-import { dealReview, aggregateByKind, fmtMoney, fmtPct, statusOf, FEATURES } from './model.js';
+import { dealReview, aggregateByKind, fmtMoney, fmtPct, statusOf, ratioOf, feeLabelOf, localISO, FEATURES } from './model.js';
 import {
-  el, icon, measure, fmtU, fmtDelta, pctText, meterCell, card, table, foldPanel, fact, emptyState, button, fmtDate, infoTip,
+  el, icon, measure, fmtU, fmtDelta, pctText, meterCell, card, table, foldPanel, fact, emptyState, fmtDate, infoTip,
 } from './ui-kit.js';
-import { kpiTiles } from './ui-deal.js';
 
 const sign = (n) => (n > 0 ? 'neg' : '');   // פער חיובי = מעל התקציב = רע
 
@@ -23,9 +22,8 @@ export function renderAnalysisTab(root, { snap, unit = 'hours' }) {
     return;
   }
 
-  /* ---------- 1. תכנון מול ביצוע — אותם אריחים כמו בראש התקציב ---------- */
+  /* ---------- 1. מצב הנתונים ---------- */
   const m = measure(snap, unit);
-  root.append(kpiTiles(snap, unit));
 
   // עסקה פתוחה: הביצוע עד היום אינו הסוף — המסקנות לתמחור נגזרות מהתחזית לסיום.
   // ההסבר המלא מאחורי ⓘ; על המסך — שורת מצב קצרה
@@ -51,7 +49,7 @@ export function renderAnalysisTab(root, { snap, unit = 'hours' }) {
     money
       ? fact(r.inProgress ? 'שכ"ט שיכסה את התחזית' : 'שכ"ט שהיה מכסה את הביצוע', fmtMoney(basis))
       : fact(r.inProgress ? 'שעות צפויות בסיום' : 'שעות בפועל', basisH === null || basisH === undefined ? '—' : `${fmtU(basisH, 'hours')}`),
-    money && r.hasFee ? fact('פער מול השכ"ט המוסכם', fmtDelta(r.feeGap, 'money'), r.feeGap > 0 ? 'neg' : '') : null,
+    money && r.hasFee ? fact(`פער מול ${feeLabelOf(d)}`, fmtDelta(r.feeGap, 'money'), r.feeGap > 0 ? 'neg' : '') : null,
   ];
   const insight = r.requiredFactor === null
     ? (r.inProgress ? 'אין עדיין תחזית לסיום — אין המלצת מקדם.' : 'אין שעות מוערכות להשוואה — הזן הערכות בגיליון כדי לקבל המלצת מקדם.')
@@ -60,10 +58,6 @@ export function renderAnalysisTab(root, { snap, unit = 'hours' }) {
       : 'התקציב כיסה את הביצוע. אפשר לשקול מקדם נמוך יותר בהצעה הבאה כדי להיות תחרותי יותר.';
   root.append(card({
     title: 'מסקנות לתמחור הבא', cls: 'concl',
-    tools: [
-      button('עסקה חדשה לפי הביצוע', { action: 'clone-from-actual', iconName: 'copy', title: 'ההערכות בעסקה החדשה = השעות שבוצעו כאן' }),
-      button('ייצוא', { action: 'export-review', iconName: 'download', title: 'ייצוא הניתוח לאקסל' }),
-    ],
   }, [
     // שני טורים: המדדים (2×2) | התובנה — במקום שורה רחבה של מספרים ומשפט ברוחב מלא
     el('div', { class: 'concl__grid' }, [
@@ -92,7 +86,7 @@ export function renderAnalysisTab(root, { snap, unit = 'hours' }) {
     ]);
     // מימוש שכ"ט — השכ"ט מול שווי השעות לפי תעריף (לא רווחיות: אין כאן עלות פנימית — היא בטאב הרווחיות)
     const profit = snap.hasFee ? card({ title: 'מימוש שכ"ט', info: `השכ"ט המוסכם מול שווי השעות לפי תעריף. זה לא רווח${FEATURES.profit ? ' — הרווחיות מול העלות הפנימית נמצאת בטאב "רווחיות"' : ''}.` }, [el('div', { class: 'facts facts--2' }, [
-      fact(d.feeModel === 'capped' ? 'תקרת שכ"ט' : 'שכ"ט מוסכם', fmtMoney(snap.agreedFee)),
+      fact(feeLabelOf(d), fmtMoney(snap.agreedFee)),
       fact('שכ"ט פחות שווי השעות עד היום', fmtMoney(snap.margin), snap.margin < 0 ? 'neg' : ''),
       fact('יתרה מהשכ"ט', snap.marginPct === null ? '—' : fmtPct(snap.marginPct, 1), snap.margin < 0 ? 'neg' : ''),
       snap.eac !== null ? fact('פער צפוי בסיום', fmtDelta(snap.agreedFee - snap.eac, 'money'), snap.agreedFee - snap.eac < 0 ? 'neg' : '') : null,
@@ -132,7 +126,7 @@ export function renderAnalysisTab(root, { snap, unit = 'hours' }) {
           el('td', { class: 'num', text: U(x.budgetCost) }),
           el('td', { class: 'num c-strong', text: U(x.actualCost) }),
           el('td', { class: `num ${sign(x.deltaCost)}`.trim(), text: D(x.deltaCost) }),
-          el('td', {}, [meterCell(x.budgetCost > 0 ? x.actualCost / x.budgetCost : 0, statusOf(x.budgetCost > 0 ? x.actualCost / x.budgetCost : 0))]),
+          el('td', {}, [meterCell(ratioOf(x.actualCost, x.budgetCost), statusOf(ratioOf(x.actualCost, x.budgetCost)))]),
         ])), { cls: 'tbl--compact' })
         : table(['דרגה', 'תוקצב', '% מהתכנון', 'בפועל', '% מהביצוע', 'פער', 'ניצול'], r.byRole.map((x) => el('tr', {}, [
           el('td', { text: x.name + (x.junior ? ' (ג׳וניור)' : '') }),
@@ -151,7 +145,7 @@ export function renderAnalysisTab(root, { snap, unit = 'hours' }) {
     root.append(foldPanel(`an-people:${d.id}`, { title: 'לפי אדם', open: false, meta: el('span', { class: 'fold__meta', text: `${r.people.length} אנשים` }) }, [
       table(['עורך דין', 'צוותים', 'תוקצב', 'בפועל', 'פער', { text: '% מהצוות', title: 'חלקו בשעות שבוצעו בצוות. אדם בכמה צוותים — שיעור לכל צוות' }, 'ניצול'],
         r.people.map((x) => {
-          const util = money ? (x.budgetCost > 0 ? x.actualCost / x.budgetCost : 0) : x.util;
+          const util = money ? ratioOf(x.actualCost, x.budgetCost) : x.util;
           const delta = money ? x.deltaCost : x.deltaHours;
           return el('tr', {}, [
             el('td', { class: 'strong', text: x.name }),
@@ -210,7 +204,7 @@ export function renderAnalysisTab(root, { snap, unit = 'hours' }) {
   /* ---------- 10. ₪ בלבד: זחילה מול תקציב הבסיס ---------- */
   if (money && snap.baselineDelta) {
     const b = snap.baselineDelta;
-    root.append(card({ title: 'מול תקציב הבסיס', sub: `נקבע ב-${fmtDate(new Date(b.capturedAt).toISOString().slice(0, 10))}` }, [el('div', { class: 'facts' }, [
+    root.append(card({ title: 'מול תקציב הבסיס', sub: `נקבע ב-${fmtDate(localISO(new Date(b.capturedAt)))}` }, [el('div', { class: 'facts' }, [
       fact('תקציב הבסיס', fmtMoney(b.base)),
       fact('התקציב הנוכחי', fmtMoney(snap.budgetCost)),
       fact('שינוי', `${fmtDelta(b.delta, 'money')}${b.pct === null ? '' : ` (${fmtPct(b.pct, 1)})`}`, b.delta > 0 ? 'neg' : ''),

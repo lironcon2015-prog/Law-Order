@@ -1,13 +1,16 @@
 // importer.js — ייבוא מקבצים: (א) חשבונות/שעות לטבלת הביצוע, (ב) גיליון תקציב קיים.
 // המיפוי מנוחש אוטומטית ומוצג למשתמש לאישור לפני הכתיבה.
 
-import { num, uid, round2, normalizeSplits, allocateHours, localISO, todayISO } from './model.js';
+import {
+  num, uid, round2, normalizeSplits, allocateHours, todayISO, monthEndISO, stripBidi, normText as norm,
+  personKey, personDisplay, isTotalsLabel,
+} from './model.js';
 
 /* ============================================================
    ייבוא רישומי ביצוע (חשבונות / שעות / הוצאות)
    ============================================================ */
 
-/** שדות היעד + מילות מפתח לזיהוי עמודות (עברית + אנגלית) */
+/** שדות היעד + מילות מפתח לזיהוי עמודות (עברית + אנגלית). `words` — נתפסות רק ככותרת שלמה או כמילה שלמה */
 export const TARGET_FIELDS = [
   { id: 'date',        label: 'תאריך ביצוע',  keys: ['תאריך ביצוע', 'תאריך עבודה', 'תאריך', 'date', 'יום'] },
   { id: 'billDate',    label: 'תאריך חיוב',   keys: ['תאריך חיוב', 'חודש חיוב', 'תקופת חיוב', 'תאריך חשבונית', 'billing date', 'bill date', 'invoice date', 'period'] },
@@ -15,10 +18,10 @@ export const TARGET_FIELDS = [
   { id: 'matter',      label: 'תיק / עסקה',   keys: ['מספר תיק', 'מס תיק', 'שם תיק', 'שם התיק', 'תיק', 'matter', 'matter no', 'matter name', 'case', 'פרויקט', 'project', 'שם עסקה', 'עסקה', 'deal'] },
   { id: 'description', label: 'תיאור',        keys: ['תיאור', 'פירוט', 'נושא', 'description', 'details', 'עבודה', 'משימה', 'narrative'] },
   { id: 'teamName',    label: 'צוות',         keys: ['צוות', 'team', 'מחלקה', 'תחום', 'practice', 'department'] },
-  { id: 'personName',  label: 'עורך דין / עובד', keys: ['שם עורך דין', 'עורך דין', 'עו"ד מטפל', 'עובד', 'שם עובד', 'מבצע', 'ביצע', 'איש צוות', 'timekeeper', 'lawyer', 'attorney', 'employee', 'user', 'שם'] },
+  { id: 'personName',  label: 'עורך דין / עובד', keys: ['שם עורך דין', 'עורך דין', 'עו"ד מטפל', 'עובד', 'שם עובד', 'מבצע', 'ביצע', 'איש צוות', 'timekeeper', 'lawyer', 'attorney', 'employee', 'user', 'שם'], words: ['עו"ד'], exact: ['name', 'full name'] },
   { id: 'roleName',    label: 'דרגה',         keys: ['דרגה', 'תפקיד', 'role', 'level', 'seniority', 'רמה'] },
   // "שעות לחיוב" קודמת ל"שעות עבודה": המדד של המערכת הוא מה שנכנס לחשבון
-  { id: 'hours',       label: 'שעות',         keys: ['שעות לחיוב', 'שעות מחויבות', 'billable hours', 'שעות', 'hours', 'זמן', 'units', 'כמות שעות'] },
+  { id: 'hours',       label: 'שעות',         keys: ['שעות לחיוב', 'שעות מחויבות', 'billable hours', 'שעות', 'hours', 'זמן', 'units', 'כמות שעות'], words: ['משך', 'duration', 'hrs'] },
   { id: 'workHours',   label: 'שעות עבודה (לידיעה)', keys: ['שעות עבודה', 'שעות שבוצעו', 'worked hours'] },
   { id: 'rate',        label: 'תעריף',        keys: ['תעריף', 'rate', 'מחיר לשעה', 'שכר שעתי'] },
   { id: 'amount',      label: 'סכום',         keys: ['סכום', 'סה"כ', 'סך הכל', 'עלות', 'amount', 'total', 'value', 'לתשלום', 'חיוב'] },
@@ -26,37 +29,49 @@ export const TARGET_FIELDS = [
   { id: 'docNumber',   label: 'מס\' מסמך',    keys: ['מספר חשבונית', 'מס\' חשבונית', 'אסמכתא', 'invoice', 'invoice no', 'doc', 'מספר'] },
 ];
 
-const norm = (s) => String(s ?? '').trim().toLowerCase().replace(/["'׳״]/g, '').replace(/\s+/g, ' ');
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * עד כמה כותרת מתאימה לשדה: זהות מלאה > מילה שלמה > הכלה (0 = אין התאמה).
+ * הסדר חשוב — אחרת כותרת כמו "שעות עבודה" חוטפת את שדה ה"תיאור" (בגלל מילת המפתח "עבודה").
+ */
+function headerScore(v, field) {
+  let best = 0;
+  const check = (list, mode) => {
+    for (const k of list || []) {
+      const nk = norm(k);
+      if (!nk) continue;
+      if (v === nk) best = Math.max(best, 100 + nk.length);
+      else if (mode !== 'exact' && new RegExp(`(^|[\\s(/])${escapeRe(nk)}([\\s)/:]|$)`).test(v)) best = Math.max(best, 60 + nk.length);
+      else if (mode === 'any' && v.includes(nk)) best = Math.max(best, 30 + nk.length);
+    }
+  };
+  check(field.keys, 'any');
+  check(field.words, 'words');
+  check(field.exact, 'exact');
+  return best;
+}
 
 /** מאתר את שורת הכותרות: השורה עם הכי הרבה התאמות למילות מפתח */
-export function detectHeaderRow(rows, limit = 12) {
+export function detectHeaderRow(rows, limit = 12, fields = TARGET_FIELDS) {
   let best = { index: -1, score: 0 };
   for (let i = 0; i < Math.min(rows.length, limit); i++) {
-    const cells = rows[i] || [];
     let score = 0;
-    for (const cell of cells) {
+    for (const cell of rows[i] || []) {
       const v = norm(cell);
-      if (!v) continue;
-      for (const f of TARGET_FIELDS) if (f.keys.some((k) => v === norm(k) || v.includes(norm(k)))) { score += 1; break; }
+      if (v && fields.some((f) => headerScore(v, f) > 0)) score += 1;
     }
     if (score > best.score) best = { index: i, score };
   }
   return best.score >= 2 ? best.index : (rows.length ? 0 : -1);
 }
 
-const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-/**
- * מנחש מיפוי עמודה→שדה. מחזיר { fieldId: columnIndex }.
- * הניקוד מעדיף התאמה מדויקת על מילה שלמה על הכלה — אחרת כותרת כמו "שעות עבודה"
- * חוטפת את שדה ה"תיאור" (בגלל מילת המפתח "עבודה") ומשאירה את התיאור ריק.
- */
 /* ============================================================
    ייבוא אנשי קשר לספריית אנשי הצוות
    ============================================================ */
 
 export const CONTACT_FIELDS = [
-  { id: 'name',  label: 'שם',      keys: ['שם מלא', 'שם', 'שם עורך דין', 'עורך דין', 'איש קשר', 'name', 'full name', 'contact'] },
+  { id: 'name',  label: 'שם',      keys: ['שם מלא', 'שם', 'שם עורך דין', 'עורך דין', 'איש קשר', 'name', 'full name', 'contact'], words: ['עו"ד'], exact: ['עובד'] },
   { id: 'title', label: 'תפקיד',   keys: ['תפקיד', 'דרגה', 'רמה', 'title', 'role', 'position', 'seniority'] },
   { id: 'team',  label: 'צוות',    keys: ['צוות', 'מחלקה', 'תחום', 'team', 'department', 'practice', 'group'] },
   { id: 'email', label: 'דוא"ל',   keys: ['דוא"ל', 'דואל', 'אימייל', 'מייל', 'email', 'e-mail', 'mail'] },
@@ -64,8 +79,25 @@ export const CONTACT_FIELDS = [
 ];
 
 /** מיפוי עמודות לאנשי קשר — אותו ניקוד כמו guessMapping, על מילון אחר */
-export function guessContactMapping(headerCells) {
-  return guessByFields(headerCells, CONTACT_FIELDS);
+export const guessContactMapping = (headerCells) => guessByFields(headerCells, CONTACT_FIELDS);
+
+/**
+ * הגיליון ושורת הכותרות של רשימת אנשים: לפי מספר השדות שזוהו (שם הוא חובה) ואז מספר השמות.
+ * pickBestSheet אינו מתאים כאן — הוא מחפש דוח שעות.
+ * @returns {{index:number, headerRow:number, mapping:object}|null}
+ */
+export function pickContactSheet(sheets) {
+  let best = null;
+  (sheets || []).forEach((sheet, index) => {
+    const rows = sheet.rows || [];
+    const headerRow = detectHeaderRow(rows, 12, CONTACT_FIELDS);
+    if (headerRow < 0) return;
+    const mapping = guessContactMapping(rows[headerRow] || []);
+    const names = mapping.name === undefined ? 0 : sheetBody(rows, headerRow).filter((r) => personKey(r[mapping.name])).length;
+    const score = (names ? 1000 : 0) + Object.keys(mapping).length * 100 + Math.min(names, 99);
+    if (!best || score > best.score) best = { index, headerRow, mapping, score };
+  });
+  return best;
 }
 
 /**
@@ -91,51 +123,17 @@ export function rowsToContacts(rows, mapping) {
   return { contacts: out, skipped };
 }
 
-export function guessMapping(headerCells) {
-  const cands = [];
-  (headerCells || []).forEach((cell, idx) => {
-    const v = norm(cell);
-    if (!v) return;
-    for (const f of TARGET_FIELDS) {
-      for (const k of f.keys) {
-        const nk = norm(k);
-        if (!nk) continue;
-        let score = 0;
-        if (v === nk) score = 100 + nk.length;
-        else if (new RegExp(`(^| )${escapeRe(nk)}( |$)`).test(v)) score = 60 + nk.length;
-        else if (v.includes(nk)) score = 30 + nk.length;
-        if (score) cands.push({ field: f.id, idx, score });
-      }
-    }
-  });
-  cands.sort((a, b) => b.score - a.score);
+/** מנחש מיפוי עמודה→שדה בדוח שעות. מחזיר { fieldId: columnIndex } */
+export const guessMapping = (headerCells) => guessByFields(headerCells, TARGET_FIELDS);
 
-  const mapping = {};
-  const used = new Set();
-  for (const c of cands) {
-    if (mapping[c.field] !== undefined || used.has(c.idx)) continue;
-    mapping[c.field] = c.idx;
-    used.add(c.idx);
-  }
-  return mapping;
-}
-
-/** אותו ניקוד כמו guessMapping, מעל רשימת שדות אחרת */
 function guessByFields(headerCells, fields) {
   const cands = [];
   (headerCells || []).forEach((cell, idx) => {
     const v = norm(cell);
     if (!v) return;
     for (const f of fields) {
-      for (const k of f.keys) {
-        const nk = norm(k);
-        if (!nk) continue;
-        let score = 0;
-        if (v === nk) score = 100 + nk.length;
-        else if (new RegExp(`(^| )${escapeRe(nk)}( |$)`).test(v)) score = 60 + nk.length;
-        else if (v.includes(nk)) score = 30 + nk.length;
-        if (score) cands.push({ field: f.id, idx, score });
-      }
+      const score = headerScore(v, f);
+      if (score) cands.push({ field: f.id, idx, score });
     }
   });
   cands.sort((a, b) => b.score - a.score);
@@ -167,7 +165,7 @@ export function pickBestSheet(sheets, { need = ['hours', 'personName'] } = {}) {
     for (const field of need) if (map[field] === undefined) score -= 4;
     // שורות עם ערך מספרי בעמודת השעות — טבלה עם המון שורות ובלי שעות אינה דוח שעות
     if (map.hours !== undefined) {
-      const withHours = sheetBody(rows, hr < 0 ? 0 : hr).filter((r) => num(r[map.hours]) > 0).length;
+      const withHours = sheetBody(rows, hr < 0 ? 0 : hr, map).filter((r) => num(r[map.hours]) > 0).length;
       score += Math.min(withHours, 100) / 100 * 3;
     }
     if (score > bestScore) { bestScore = score; bestIdx = i; }
@@ -175,36 +173,7 @@ export function pickBestSheet(sheets, { need = ['hours', 'personName'] } = {}) {
   return bestIdx;
 }
 
-/* ---------- זהות של אדם ---------- */
-
-/** תארים שמופיעים לפני השם ואינם חלק ממנו (אחרי norm הגרשיים כבר הוסרו) */
-const TITLE_RE = /^(עוד|עוהד|עורך דין|עורכת דין|דר|פרופ|מר|גב|adv|advocate|mr|mrs|ms|dr|prof)\.?\s+/;
-
-/**
- * מפתח זהות של אדם — כדי ש"עו"ד דנה כהן", "דנה כהן" ו-"כהן, דנה" יהיו אותו אדם.
- * מסיר תארים, הופך "משפחה, פרטי" ל-"פרטי משפחה", ומנקה פיסוק.
- */
-export function personKey(name) {
-  let s = norm(name);
-  if (!s) return '';
-  for (let i = 0; i < 2 && TITLE_RE.test(s); i++) s = s.replace(TITLE_RE, '');
-  if (s.includes(',')) s = s.split(',').map((t) => t.trim()).filter(Boolean).reverse().join(' ');
-  return s.replace(/[.,;:|]/g, ' ').replace(/\s+/g, ' ').trim();
-}
-
-/** נרמול שם אדם להשוואה בין קבצים */
-export const normPerson = (s) => personKey(s);
-
-/** שם לתצוגה — בלי תואר ובלי היפוך "משפחה, פרטי" */
-export function personDisplay(name) {
-  let s = String(name ?? '').trim().replace(/\s+/g, ' ');
-  const t = new RegExp(TITLE_RE.source.replace('עוד', 'עו["\'׳״]?ד').replace('עוהד', 'עוה["\'׳״]?ד'), 'i');
-  for (let i = 0; i < 2 && t.test(s); i++) s = s.replace(t, '');
-  if (s.includes(',')) s = s.split(',').map((x) => x.trim()).filter(Boolean).reverse().join(' ');
-  return s.trim();
-}
-
-const HEADER_WORDS = new Set(TARGET_FIELDS.flatMap((f) => [norm(f.label), ...f.keys.map(norm)]));
+const HEADER_WORDS = new Set(TARGET_FIELDS.flatMap((f) => [f.label, ...f.keys, ...(f.words || []), ...(f.exact || [])].map(norm)));
 
 /**
  * מסנן ערכים שאינם שם של אדם: כותרת שחזרה בעמוד הבא, שורת "סה"כ", מספר או תאריך.
@@ -213,39 +182,10 @@ const HEADER_WORDS = new Set(TARGET_FIELDS.flatMap((f) => [norm(f.label), ...f.k
 export function looksLikePerson(name) {
   const s = norm(name);
   if (!s || s.length < 2) return false;
-  if (HEADER_WORDS.has(s)) return false;
-  if (/^(סהכ|סה כ|סיכום|total|subtotal|עמוד|page|המשך)(\s|$)/.test(s)) return false;
+  if (HEADER_WORDS.has(s) || isTotalsLabel(s)) return false;
+  if (/^(סיכום|עמוד|page|המשך)(\s|$)/.test(s)) return false;
   if (/^[\d\s./,+-]+$/.test(s)) return false;
   return true;
-}
-
-const tokens = (key) => key.split(' ').filter(Boolean);
-
-/**
- * התאמה מקורבת בין שם בדוח לשם מוכר: זהות מלאה, אותן מילים בסדר אחר,
- * או ראשי תיבות ("מ. אברהמי" ↔ "משה אברהמי").
- * @returns {{key:string, exact:boolean}|null}
- */
-export function fuzzyPersonMatch(key, candidateKeys) {
-  if (!key) return null;
-  const list = [...new Set(candidateKeys || [])].filter(Boolean);
-  if (list.includes(key)) return { key, exact: true };
-  const a = tokens(key);
-  if (!a.length) return null;
-  const setEq = (x, y) => x.length === y.length && [...x].sort().join(' ') === [...y].sort().join(' ');
-  const initialsEq = (x, y) => x.length === y.length
-    && x.every((t, i) => t === y[i] || ((t.length === 1 || y[i].length === 1) && t[0] === y[i][0]));
-
-  for (const cand of list) {
-    const b = tokens(cand);
-    if (setEq(a, b)) return { key: cand, exact: false };
-  }
-  for (const cand of list) {
-    const b = tokens(cand);
-    if (initialsEq(a, b)) return { key: cand, exact: false };
-    if (initialsEq([...a].reverse(), b)) return { key: cand, exact: false };
-  }
-  return null;
 }
 
 /* ============================================================
@@ -275,7 +215,7 @@ function groupHeaderOf(row, mapping) {
   if (mapping.date !== undefined && toISODate(row[mapping.date])) return null;
   const texts = filled.map((i) => cellText(row[i]));
   if (!texts.some((t) => /[A-Za-z֐-׿0-9]{2,}/.test(t))) return null;
-  if (texts.some((t) => /^(סהכ|סה כ|סיכום|total|subtotal)(\s|$)/.test(norm(t)))) return null;
+  if (texts.some((t) => isTotalsLabel(t) || /^סיכום(\s|:|$)/.test(norm(t)))) return null;
   const strong = texts.some((t) => MATTER_RE.test(t.replace(/["'׳״]/g, '')));
   // טקסט בודד בעמודת התיאור הוא המשך תיאור ולא כותרת תיק
   if (!strong && filled.length === 1 && filled[0] === mapping.description) return null;
@@ -307,7 +247,7 @@ export function splitByMatter(rows, headerRow, mapping, mode = 'auto') {
   };
   const done = (m) => ({ mode: groups.size ? m : 'none', groups: [...groups.values()].filter((g) => g.hours > 0 || g.rows.length), unassigned });
 
-  const body = sheetBody(rows, headerRow);
+  const body = sheetBody(rows, headerRow, mapping);
   const hasColumn = mapping.matter !== undefined && body.some((r) => cellText(r[mapping.matter]));
   if (mode === 'column' || (mode === 'auto' && hasColumn)) {
     if (mapping.matter === undefined) return done('none');
@@ -333,8 +273,13 @@ export function splitByMatter(rows, headerRow, mapping, mode = 'auto') {
   return done('header');
 }
 
+/** האם רצף המילים `part` מופיע ברציפות בתוך `whole` */
+const hasSequence = (whole, part) => part.length > 0
+  && whole.some((_, i) => part.every((t, j) => whole[i + j] === t));
+
 /**
  * מתאים שם תיק מהדוח לעסקה במערכת: זיכרון (שיוך ידני קודם) → מספר תיק → שם העסקה.
+ * מספר תיק מושווה כמספר **שלם**: "10" אינו מתאים ל-"2010-55". קוד קצר (עד 3 תווים) רק כשהוא כל קוד התיק בדוח.
  * התאמה דו-משמעית (שתי עסקאות מתאימות באותה רמה) אינה מוחזרת — המשתמש יבחר.
  * @returns {{dealId:string, how:'memory'|'code'|'name'}|null}
  */
@@ -344,16 +289,16 @@ export function matchMatterToDeal(label, deals, memory = {}) {
   const remembered = memory[key];
   if (remembered && deals.some((d) => d.id === remembered)) return { dealId: remembered, how: 'memory' };
   const tight = (v) => matterKey(v).replace(/\s+/g, '');
-  const keyTight = key.replace(/\s+/g, '');
   const pick = (list, how) => (list.length === 1 ? { dealId: list[0].id, how } : null);
-  const byCode = deals.filter((d) => { const c = tight(d.code); return c.length >= 2 && keyTight.includes(c); });
-  // כמה קודים מוכלים זה בזה ("12" בתוך "123") — הארוך ביותר הוא המדויק
-  if (byCode.length > 1) {
-    const max = Math.max(...byCode.map((d) => tight(d.code).length));
-    const longest = byCode.filter((d) => tight(d.code).length === max);
-    if (longest.length === 1) return { dealId: longest[0].id, how: 'code' };
-  }
-  const code = pick(byCode, 'code');
+  const bare = String(label).replace(MATTER_PREFIX_RE, '').trim() || String(label);
+  const fileCode = tight(parseMatterLabel(bare).code);
+  const whole = pick(deals.filter((d) => { const c = tight(d.code); return !!c && (c === fileCode || c === tight(bare)); }), 'code');
+  if (whole) return whole;
+  // הקוד מופיע בתוך טקסט ארוך יותר — כרצף מילים שלם; כמה קודים כאלה → הארוך ביותר הוא המדויק
+  const words = key.split(' ');
+  const byCode = deals.filter((d) => tight(d.code).length >= 4 && hasSequence(words, matterKey(d.code).split(' ')));
+  const max = Math.max(0, ...byCode.map((d) => tight(d.code).length));
+  const code = pick(byCode.filter((d) => tight(d.code).length === max), 'code');
   if (code) return code;
   const exact = pick(deals.filter((d) => matterKey(d.name) === key), 'name');
   if (exact) return exact;
@@ -378,7 +323,7 @@ export function parseMatterLabel(label) {
 /**
  * מוציא את רשימת האנשים (עורכי דין / עובדים) שמופיעים בקובץ, עם היקף העבודה שלהם.
  * שמות שנכתבו בווריאציות שונות מתאחדים לרשומה אחת.
- * @returns {Array<{name, key, legacyKey, variants, rows, hours, amount, teamHint, roleHint}>}
+ * @returns {Array<{name, key, variants, rows, hours, amount, teamHint, roleHint}>}
  */
 export function collectPeople(rows, mapping) {
   if (mapping.personName === undefined) return [];
@@ -390,7 +335,7 @@ export function collectPeople(rows, mapping) {
     const key = personKey(name);
     if (!key) continue;
     const display = personDisplay(name);
-    const cur = map.get(key) || { name: display, key, legacyKey: norm(name), variants: [], rows: 0, hours: 0, amount: 0, teamHint: '', roleHint: '', rates: new Map() };
+    const cur = map.get(key) || { name: display, key, variants: [], rows: 0, hours: 0, amount: 0, teamHint: '', roleHint: '', rates: new Map() };
     if (display.length > cur.name.length) cur.name = display;
     if (!cur.variants.includes(name)) cur.variants.push(name);
     cur.rows += 1;
@@ -416,47 +361,116 @@ export function collectPeople(rows, mapping) {
 
 /**
  * גוף הגיליון: כל מה שאחרי שורת הכותרות, בלי שורות ריקות ובלי **כותרות שחוזרות**
- * בראש כל עמוד (בדוח PDF רב-עמודי הן חוזרות כשורת נתונים).
+ * בראש כל עמוד (בדוח PDF רב-עמודי הן חוזרות כשורת נתונים). עם `mapping` מסוננת גם שורה
+ * שבעמודת השם שלה כתוב "סה"כ…" — היא סיכום של עובד או של תיק, גם כשיש בה טקסט נוסף.
  */
-export function sheetBody(rows, headerRow) {
+export function sheetBody(rows, headerRow, mapping = null) {
   const header = rows[headerRow] || [];
   const sig = (r) => (r || []).map((c) => norm(c)).join('|');
   const headerSig = sig(header);
   return (rows || []).slice(headerRow + 1).filter((r) => {
     if (!r || !r.some((c) => c !== null && c !== undefined && c !== '')) return false;
     if (sig(r) === headerSig) return false;
+    if (mapping?.personName !== undefined && isTotalsLabel(r[mapping.personName])) return false;
     return !isTotalsRow(r);
   });
 }
 
 /**
- * שורת סיכום ("סה"כ 115.86") — המספרים בה זהים לסכום כל השורות, ולכן קליטה שלה
- * מכפילה את הדוח. מזוהה לפי כך שכל הטקסט בשורה הוא מילת סיכום.
+ * שורת סיכום ("סה"כ 115.86", "סך הכל שעות") — המספרים בה זהים לסכום השורות, ולכן קליטה שלה
+ * מכפילה את הדוח. מזוהה לפי כך שכל הטקסט בשורה הוא תווית סיכום (סכומים, מטבע ותאריך אינם טקסט).
  */
 export function isTotalsRow(row) {
-  const texts = (row || []).filter((c) => typeof c === 'string' && c.trim());
-  if (!texts.length || texts.length > 2) return false;
-  return texts.every((c) => /^(סהכ|סה כ|סיכום|total|subtotal|grand total)(\s|$)/.test(norm(c)));
+  const texts = (row || []).filter((c) => typeof c === 'string' && /[a-zא-ת]/i.test(c.replace(/ש["״']?ח|nis|ils/gi, '')));
+  if (!texts.length || texts.length > 3) return false;
+  // "סיכום תיק 1234" הוא סיכום רק בשורה בלי תאריך; עם תאריך זה תיאור של עבודה
+  const dated = row.some((c) => typeof c === 'string' && toISODate(c));
+  return texts.every((c) => isTotalsLabel(c) || (!dated && /^סיכום(\s|:|$)/.test(norm(c))));
 }
 
-/** ממיר ערך תא לתאריך ISO (yyyy-mm-dd) — תומך בפורמט ישראלי dd/mm/yyyy */
-export function toISODate(v) {
+/* ============================================================
+   תאריכים ותקופות — מחזירים '' כשהערך אינו חד-משמעי, ולא מנחשים
+   ============================================================ */
+
+const pad2 = (n) => String(n).padStart(2, '0');
+/** תאריך ISO רק אם הוא קיים בלוח השנה (31/02 → '') */
+function isoOf(y, m, d) {
+  const t = new Date(Date.UTC(y, m - 1, d));
+  const real = y >= 1950 && y <= 2150 && t.getUTCMonth() === m - 1 && t.getUTCDate() === d;
+  return real ? `${y}-${pad2(m)}-${pad2(d)}` : '';
+}
+/** שנה בשתי ספרות נחשבת רק כשהיא סבירה לדוח שעות (עשר שנים אחורה עד שנתיים קדימה) */
+function yearOf(text) {
+  if (text.length === 4) return Number(text);
+  const y = 2000 + Number(text);
+  const now = new Date().getFullYear();
+  return y >= now - 10 && y <= now + 2 ? y : 0;
+}
+
+const MONTH_NAMES = [
+  ['ינואר', 'ינו', 'january', 'jan'], ['פברואר', 'פבר', 'february', 'feb'], ['מרץ', 'מרס', 'march', 'mar'],
+  ['אפריל', 'אפר', 'april', 'apr'], ['מאי', 'may'], ['יוני', 'יונ', 'june', 'jun'], ['יולי', 'יול', 'july', 'jul'],
+  ['אוגוסט', 'אוג', 'august', 'aug'], ['ספטמבר', 'ספט', 'september', 'sept', 'sep'], ['אוקטובר', 'אוק', 'october', 'oct'],
+  ['נובמבר', 'נוב', 'november', 'nov'], ['דצמבר', 'דצמ', 'december', 'dec'],
+];
+const MONTH_BY_NAME = new Map(MONTH_NAMES.flatMap((names, i) => names.map((n) => [n, i + 1])));
+/** החודשים ששמם מופיע בטקסט (גם עם אות יחס: "במאי", "לחודש מרץ") */
+function monthsNamedIn(s) {
+  const found = new Set();
+  for (const w of s.split(/[^a-zא-ת]+/).filter(Boolean)) {
+    const m = MONTH_BY_NAME.get(w) || MONTH_BY_NAME.get(w.replace(/^[בלהמ]/, ''));
+    if (m) found.add(m);
+  }
+  return [...found];
+}
+const dropClock = (s) => s.replace(/\d{1,2}:\d{2}(:\d{2})?(\.\d+)?\s*(am|pm)?/g, ' ');
+
+const YMD_RE = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)/;
+const DMY_RE = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4}|\d{2})(?!\d)/;
+
+/**
+ * סדר היום והחודש בעמודת תאריכים: ברירת המחדל יום/חודש; 'mdy' רק כשיש תאריכים שאפשריים רק
+ * בסדר אמריקאי (05/13/2026) ואין אף אחד שאפשרי רק בסדר הישראלי.
+ */
+export function detectDateOrder(values) {
+  let dmy = 0, mdy = 0;
+  for (const v of values || []) {
+    const m = typeof v === 'string' ? DMY_RE.exec(stripBidi(v).trim()) : null;
+    if (!m) continue;
+    if (Number(m[1]) > 12) dmy += 1;
+    else if (Number(m[2]) > 12) mdy += 1;
+  }
+  return mdy && !dmy ? 'mdy' : 'dmy';
+}
+
+/**
+ * ממיר ערך תא לתאריך ISO (yyyy-mm-dd): dd/mm/yyyy (או mm/dd לפי `order`), yyyy-mm-dd, תאריך עם שם חודש
+ * בעברית או באנגלית, ומספר סידורי של אקסל — גם כשיש אחריו שעה. ערך שאינו תאריך קיים מחזיר ''.
+ */
+export function toISODate(v, order = 'dmy') {
   if (v === null || v === undefined || v === '') return '';
   if (typeof v === 'number') {
-    const ms = Math.round((v - 25569) * 86400000);
-    const d = new Date(ms);
-    return Number.isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 10);
+    if (v >= 20000 && v <= 80000) return new Date((Math.floor(v) - 25569) * 86400000).toISOString().slice(0, 10);
+    const s = String(v);
+    return /^\d{8}$/.test(s) ? isoOf(Number(s.slice(0, 4)), Number(s.slice(4, 6)), Number(s.slice(6))) : '';
   }
-  const s = String(v).trim();
-  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
-  const m = /^(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})$/.exec(s);
-  if (m) {
-    let [, d, mo, y] = m;
-    if (y.length === 2) y = String(2000 + Number(y));
-    return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  const s = norm(v);
+  const ymd = YMD_RE.exec(s);
+  if (ymd) return isoOf(Number(ymd[1]), Number(ymd[2]), Number(ymd[3]));
+  const dmy = DMY_RE.exec(s);
+  if (dmy) {
+    const y = yearOf(dmy[3]);
+    const [a, b] = [Number(dmy[1]), Number(dmy[2])];
+    // תאריך שאפשרי רק בסדר אחד נקרא בו, גם אם העמודה כתובה בסדר האחר
+    return order === 'mdy' ? isoOf(y, a, b) || isoOf(y, b, a) : isoOf(y, b, a) || isoOf(y, a, b);
   }
-  const parsed = new Date(s);
-  return Number.isNaN(parsed.getTime()) ? '' : localISO(parsed);
+  const months = monthsNamedIn(s);
+  // "יום שלישי 12 במאי 2026" כן, משפט שמוזכר בו חודש — לא
+  if (months.length !== 1 || s.split(/[^a-zא-ת]+/).filter(Boolean).length > 3) return '';
+  const nums = dropClock(s).split(/\D+/).filter(Boolean);
+  const year = nums.find((n) => n.length === 4) || (nums.length > 1 ? nums[1] : '');
+  const day = nums.find((n) => n.length <= 2);
+  return year && day ? isoOf(yearOf(year), months[0], Number(day)) : '';
 }
 
 /**
@@ -466,23 +480,34 @@ export function toISODate(v) {
  * וכל הרשומות שנוצרו מאותה שורה נושאות allocGroupId משותף כדי שאפשר יהיה
  * לשנות את האלוקציה בדיעבד.
  * @param opts { dealId, resolve(person, roleName) → [{teamId,lineId,roleId,pct}] | {teamId,lineId,roleId} | null,
- *               cumulative: boolean, currentByLine: Map<lineId, hours>, fileName, batchId, defaultDate }
+ *               cumulative: boolean, fileName, batchId, defaultDate, existing, source,
+ *               currentFor(lineId, person) → מה שכבר נספר מקבצים · manualFor(lineId, person) → הזנות ידניות שהדוח יחליף,
+ *               who(name) → זהות האדם (personIdentity) }
+ * @returns {{records, skipped, unmatched, billPeriods, duplicates, dateRange,
+ *            dateOrder:'dmy'|'mdy', badDates:{count,sample,date}, badPeriods:{count,sample}, longDays:Array<{person,date,hours}>}}
  */
 export function rowsToProgress(rows, mapping, opts) {
   const {
-    dealId, resolve, cumulative = false, currentFor = () => 0,
-    fileName = '', batchId = '', defaultDate = '', existing = [], source = 'import',
+    dealId, resolve, cumulative = false, currentFor = () => 0, manualFor = () => 0, who = personKey,
+    fileName = '', batchId = '', defaultDate = '', existing = [], source = 'import', orderRows = rows,
   } = opts;
   const pick = (row, field) => (mapping[field] === undefined ? null : row[mapping[field]]);
+  const orderOf = (field) => (mapping[field] === undefined ? 'dmy' : detectDateOrder((orderRows || []).map((r) => r?.[mapping[field]])));
+  const dateOrder = orderOf('date');
+  const billOrder = orderOf('billDate');
+  const fallbackDate = defaultDate || todayISO();
+  const badDates = { count: 0, sample: '', date: fallbackDate };
+  const badPeriods = { count: 0, sample: '' };
+  const byDay = new Map();    // אדם+יום → שעות, לאיתור יום של יותר מ-24 שעות
   const out = [];
   const unmatched = new Set();
-  const totals = new Map();   // מפתח אדם → סך שעות בקובץ (למצב מצטבר)
+  const totals = new Map();   // זהות האדם → סך שעות בקובץ (למצב מצטבר)
   let skipped = 0;
 
   // מה שכבר דווח, לפי שורה+תאריך+אדם — לזיהוי חפיפה בין דוחות
   const reported = new Map();
   for (const p of existing) {
-    const k = progressKey(p);
+    const k = progressKey(p, who);
     const cur = reported.get(k) || { hours: 0, count: 0 };
     cur.hours = round2(cur.hours + num(p.hours));
     cur.count += 1;
@@ -490,7 +515,7 @@ export function rowsToProgress(rows, mapping, opts) {
   }
 
   const markDuplicate = (rec) => {
-    const prev = reported.get(progressKey(rec));
+    const prev = reported.get(progressKey(rec, who));
     rec.duplicate = !!prev;
     rec.existingHours = prev ? prev.hours : 0;
     return rec;
@@ -501,14 +526,27 @@ export function rowsToProgress(rows, mapping, opts) {
     const hours = num(pick(row, 'hours'));
     if (!hours) { skipped++; continue; }
     const person = String(pick(row, 'personName') ?? '').trim();
+    // "סך הכל שעות" בעמודת השם — סיכום, לא עובד. קליטה שלו מכפילה את הדוח
+    if (isTotalsLabel(person)) { skipped++; continue; }
     const roleName = String(pick(row, 'roleName') ?? '').trim();
     const targets = asSplits(resolve ? resolve(person, roleName) : null);
     if (!targets.length) unmatched.add(person || roleName || '(ללא שם)');
-    const billPeriod = billPeriodOf(pick(row, 'billDate'));
-    const date = toISODate(pick(row, 'date')) || (billPeriod ? `${billPeriod}-01` : '') || defaultDate || todayISO();
+    const billCell = pick(row, 'billDate');
+    const billPeriod = billPeriodOf(billCell, billOrder);
+    if (!billPeriod && String(billCell ?? '').trim()) { badPeriods.count += 1; badPeriods.sample ||= String(billCell).trim(); }
+    const dateCell = pick(row, 'date');
+    const workDate = toISODate(dateCell, dateOrder);
+    const date = workDate || (billPeriod ? `${billPeriod}-01` : '') || fallbackDate;
+    if (!workDate && String(dateCell ?? '').trim()) { badDates.count += 1; if (!badDates.sample) { badDates.sample = String(dateCell).trim(); badDates.date = date; } }
+    if (workDate) {
+      const k = `${who(person)}|${workDate}`;
+      const day = byDay.get(k) || { person, date: workDate, hours: 0 };
+      day.hours = round2(day.hours + hours);
+      byDay.set(k, day);
+    }
 
     if (cumulative) {
-      const key = personKey(person) || `~${person}`;
+      const key = who(person) || `~${person}`;
       const cur = totals.get(key) || { hours: 0, date, targets, person };
       cur.hours += hours;
       if (targets.length) cur.targets = targets;
@@ -521,7 +559,7 @@ export function rowsToProgress(rows, mapping, opts) {
       dealId, person, date, source, fileName, batchId, billPeriod,
       // תקופת החיוב היא גם התקופה שהרשומה "מכסה" — כך דיווח ידני באותו חודש מוחלף
       periodFrom: billPeriod ? `${billPeriod}-01` : date,
-      periodTo: billPeriod ? monthEnd(billPeriod) : date,
+      periodTo: billPeriod ? monthEndISO(billPeriod) : date,
       sourceHours: round2(hours),
     };
     if (!targets.length) {
@@ -545,7 +583,7 @@ export function rowsToProgress(rows, mapping, opts) {
 
   // דוח מצטבר: רושמים רק את ההפרש מול מה שכבר דווח, לכל יעד באלוקציה
   if (cumulative) {
-    for (const [key, rec] of totals) {
+    for (const rec of totals.values()) {
       const targets = rec.targets || [];
       if (!targets.length) { skipped++; continue; }
       const groupId = uid('alc');
@@ -554,21 +592,25 @@ export function rowsToProgress(rows, mapping, opts) {
         // מה שכבר דווח **לאותו אדם** באותה שורה — שורת דרגה יכולה להכיל כמה אנשים
         const already = num(currentFor(t.lineId, rec.person));
         const delta = round2(parts[i] - already);
-        if (!delta) { skipped++; return; }
+        // הפרש אפס נרשם רק כשיש הזנה ידנית שהדוח מחליף — הרשומה היא מה שאומר למערכת שהתקופה כוסתה
+        if (!delta && !num(manualFor(t.lineId, rec.person))) { skipped++; return; }
         out.push({
           dealId, teamId: t.teamId || '', lineId: t.lineId || '', roleId: t.roleId || '',
-          person: rec.person, date: rec.date, hours: delta, source, fileName, batchId,
+          person: rec.person, date: rec.date, hours: delta, source, fileName, batchId, cumulative: true,
           allocGroupId: groupId, allocPct: t.pct, sourceHours: delta,
           note: `דוח מצטבר: ${round2(parts[i])} שעות${targets.length > 1 ? ` (${t.pct}%)` : ''} · דווח קודם ${already}`,
         });
       });
-      void key;
     }
   }
+  // יום של יותר מ-24 שעות — רק בדוח יומי (כמה תאריכים); בדוח מסכם שורה אחת היא חודש שלם
+  const daily = new Set([...byDay.values()].map((d) => d.date)).size >= 3;
   const periods = [...new Set(out.map((r) => r.billPeriod).filter(Boolean))].sort();
   return {
     records: out, skipped, unmatched: [...unmatched], billPeriods: periods,
     duplicates: out.filter((r) => r.duplicate).length,
+    dateOrder, badDates, badPeriods,
+    longDays: daily ? [...byDay.values()].filter((d) => d.hours > 24) : [],
     dateRange: out.length
       ? { from: out.reduce((m, r) => (r.date < m ? r.date : m), out[0].date), to: out.reduce((m, r) => (r.date > m ? r.date : m), out[0].date) }
       : null,
@@ -586,18 +628,37 @@ export function asSplits(target) {
  * מפתח זהות של דיווח. כשיש **תקופת חיוב** היא הזהות (כך שדוחות שונים לאותה תקופת
  * חיוב לא ייספרו פעמיים גם אם תאריכי הביצוע שונים); אחרת — תאריך הביצוע.
  */
-export const progressKey = (p) => `${p.lineId || ''}|${p.billPeriod || p.date || ''}|${normPerson(p.person)}`;
+export const progressKey = (p, who = personKey) => `${p.lineId || ''}|${p.billPeriod || p.date || ''}|${who(p.person)}`;
 
-/** תקופת חיוב מנורמלת: תאריך מלא → חודש (YYYY-MM), כי חיוב הוא חודשי בדרך כלל */
-export const billPeriodOf = (v) => {
-  const iso = toISODate(v);
-  return iso ? iso.slice(0, 7) : '';
-};
-
-/** היום האחרון בחודש YYYY-MM */
-function monthEnd(ym) {
-  const [y, m] = ym.split('-').map(Number);
-  return new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10);
+/**
+ * תקופת חיוב → חודש (YYYY-MM), כי חיוב הוא חודשי: תאריך מלא, 03/2026, "מרץ 2026", "Mar-26".
+ * טווח בתוך חודש אחד נקרא כאותו חודש; טווח של כמה חודשים, רבעון או חודש בלי שנה → '' (לא מנחשים).
+ */
+export function billPeriodOf(v, order = 'dmy') {
+  if (v === null || v === undefined || v === '') return '';
+  const month = (y, m) => (y >= 2000 && y <= 2150 && m >= 1 && m <= 12 ? `${y}-${pad2(m)}` : '');
+  if (typeof v === 'number') return v >= 200001 && v <= 215012 ? month(Math.floor(v / 100), v % 100) : toISODate(v).slice(0, 7);
+  const s = dropClock(norm(v)).trim();
+  if (/^\d{6}$/.test(s)) return billPeriodOf(Number(s));
+  const dates = s.match(/\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}/g) || [];
+  if (dates.length) {
+    const found = new Set(dates.map((d) => toISODate(d, order).slice(0, 7)));
+    return found.size === 1 ? [...found][0] : '';
+  }
+  const nums = s.split(/\D+/).filter(Boolean);
+  const names = monthsNamedIn(s);
+  if (names.length) {
+    const y4 = nums.filter((n) => n.length === 4);
+    // שתי ספרות הן שנה רק אחרי שם החודש ("מרץ 26"); לפניו הן יום ("26 מרץ")
+    const y2 = nums.length === 1 ? /[a-zא-ת][\s\-/.,]*(\d{2})$/.exec(s) : null;
+    const year = y4.length === 1 ? Number(y4[0]) : y2 ? yearOf(y2[1]) : 0;
+    return names.length === 1 ? month(year, names[0]) : '';
+  }
+  if (/רבעון|חציון|quarter|(^|\W)q\d/.test(s)) return '';
+  const pair = /(?:^|\D)(\d{1,2})(?:\s*[-/.]\s*|\s+)(\d{4}|\d{2})(?!\d)/.exec(s);
+  if (nums.length === 2 && pair) return month(yearOf(pair[2]), Number(pair[1]));
+  const reversed = /(?:^|\D)(\d{4})(?:\s*[-/.]\s*|\s+)(\d{1,2})(?!\d)/.exec(s);
+  return nums.length === 2 && reversed ? month(Number(reversed[1]), Number(reversed[2])) : '';
 }
 
 /* ============================================================
@@ -689,8 +750,35 @@ export function parseBudgetSheet(rows, knownRoleNames = []) {
   let current = null;
   let inRatesBlock = false;
 
+  /*
+   * דרגה שאינה בתעריפון: שם לא מוכר בעמודת הדרגות, עם מספרים באותן עמודות כמו שורת הדרגה הצמודה.
+   * בלי זה היא נקראה כשם של צוות, ולקחה אליה את השורות שאחריה. שם של צוות עם הסיכום שלו אינו דרגה:
+   * המספר הגדול בשורה (העלות) שווה לסכום השורות הצמודות.
+   */
+  const numbersIn = (r) => (rows[r] || []).flatMap((cell, c) => (isNum(cell) && c !== budgetCol && c < numberLimit ? [{ col: c, value: cell }] : []));
+  const isTotalRow = (r, top) => [1, -1].some((step) => {
+    let sum = 0;
+    for (let i = r + step; Math.abs(i - r) <= 40; i += step) {
+      const hit = numbersIn(i).find((n) => n.col === top.col);
+      if (!hit) return false;
+      sum += hit.value;
+      if (Math.abs(sum - top.value) < 1) return true;
+    }
+    return false;
+  });
+  const unknownRole = (r) => {
+    const name = rows[r]?.[budgetCol];
+    if (typeof name !== 'string' || !name.trim() || name.trim().length > 40 || headerNoise.test(name)) return null;
+    const numbers = numbersIn(r);
+    if (numbers.length < 2) return null;
+    const cols = (list) => list.map((n) => n.col).join();
+    if (![r - 1, r + 1].some((i) => candByRow.has(i) && cols(candByRow.get(i).numbers) === cols(numbers))) return null;
+    if (isTotalRow(r, numbers.reduce((a, b) => (b.value > a.value ? b : a)))) return null;
+    return { r, labelCol: budgetCol, roleName: name.trim(), numbers };
+  };
+
   rows.forEach((row, r) => {
-    const cand = candByRow.get(r);
+    const cand = candByRow.get(r) || (current ? unknownRole(r) : null);
     if (cand) {
       // טבלת תעריפים שיושבת באותה עמודה כמו שורות התקציב: מזוהה לפי כותרת "תעריפים",
       // או לפי שורת דרגה עם מספר יחיד שמופיעה לפני שהוגדר צוות כלשהו.
@@ -730,6 +818,31 @@ export function parseBudgetSheet(rows, knownRoleNames = []) {
 function originalName(textCells, normalized) {
   const hit = textCells.find((t) => norm(t.text) === normalized);
   return hit ? hit.text : normalized;
+}
+
+/**
+ * מתאים את הצוותים שבגיליון לצוותים שכבר יש בעסקה (לפי שם), ואת השורות לפי דרגה — כדי שייבוא חוזר
+ * יעדכן אותם ולא ייצור אותם שוב. כשבצוות הקיים כמה שורות לאותה דרגה (למשל אחרי פריסה לאנשים)
+ * לא ברור איזו מהן לעדכן, ולכן הצוות מהגיליון נוצר בנפרד (`split`).
+ * @returns {Array<{name, team, split, pairs:[{line, existing}], kept}>} team — הצוות שיעודכן, או null כשהצוות חדש
+ */
+export function matchBudgetTeams(parsedTeams, dealTeams) {
+  const free = [...(dealTeams || [])];
+  const byRole = (lines) => {
+    const map = new Map();
+    for (const l of lines) map.set(norm(l.roleName), [...(map.get(norm(l.roleName)) || []), l]);
+    return map;
+  };
+  return (parsedTeams || []).map((t) => {
+    const at = free.findIndex((x) => norm(x.name) === norm(t.name));
+    const team = at >= 0 ? free.splice(at, 1)[0] : null;
+    const have = byRole(team?.lines || []);
+    const split = [...byRole(t.lines)].some(([role, lines]) => (have.get(role) || []).length > 1 && have.get(role).length !== lines.length);
+    if (!team || split) return { name: t.name, team: null, split, pairs: t.lines.map((line) => ({ line, existing: null })), kept: [] };
+    const pairs = t.lines.map((line) => ({ line, existing: have.get(norm(line.roleName))?.shift() || null }));
+    // שורות עם שעות שאינן בגיליון נשארות בצוות, והתצוגה המקדימה אומרת את זה
+    return { name: t.name, team, split: false, pairs, kept: [...have.values()].flat().filter((l) => num(l.estHours) || num(l.hoursOverride)) };
+  });
 }
 
 /** מזהה מבין המספרים בשורה: עלות (=שעות×תעריף), שעות תקציב, ושעות מוערכות */

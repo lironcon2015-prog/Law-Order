@@ -40,10 +40,12 @@ export const OPEN_STATUSES = ['active', 'onhold'];
 export const isOpenDeal = (deal) => OPEN_STATUSES.includes(deal?.status || 'active');
 
 export const FEE_MODELS = [
-  { id: 'hourly', label: 'שעתי',            hint: 'חיוב לפי שעות בפועל. התקציב הוא תחזית ובקרה.' },
-  { id: 'capped', label: 'שעתי עם תקרה',    hint: 'חיוב לפי שעות עד תקרה מוסכמת. חריגה = הפסד.' },
-  { id: 'fixed',  label: 'פיקס (Fixed Fee)', hint: 'שכ"ט קבוע. הרווחיות = שכ"ט פחות עלות בפועל.' },
-  { id: 'retainer', label: 'ריטיינר',        hint: 'הסכום שמוזן הוא חודשי — מוכפל במספר חודשי העסקה לפי תאריכי הפתיחה והסיום.' },
+  // amount — מה הסכום שמוזן אומר בכל מודל (תווית השדה); total — שם השכ"ט הכולל שנגזר ממנו.
+  // במודל שעתי אין סכום מוסכם, והשדה מוסתר
+  { id: 'hourly', label: 'שעתי', amount: '', hint: 'חיוב לפי שעות בפועל. התקציב הוא תחזית ובקרה.' },
+  { id: 'capped', label: 'שעתי עם תקרה', amount: 'תקרת שכ"ט (₪)', total: 'תקרת שכ"ט', hint: 'חיוב לפי שעות עד תקרה מוסכמת. מה שמעל התקרה לא נגבה.' },
+  { id: 'fixed', label: 'פיקס (Fixed Fee)', amount: 'שכ"ט קבוע (₪)', total: 'שכ"ט קבוע', hint: 'הלקוח משלם את הסכום המלא, גם אם העבודה הייתה קצרה או ארוכה מהצפוי.' },
+  { id: 'retainer', label: 'ריטיינר', amount: 'סכום חודשי (₪)', total: 'סך הריטיינר', hint: 'הסכום שמוזן הוא חודשי — מוכפל במספר חודשי העסקה, מתאריך הפתיחה עד תאריך היעד.' },
 ];
 
 /** סוגי רישום בחשבונות (נתונים ישנים — טאב החשבונות בוטל; נשמר לנרמול בלבד) */
@@ -67,10 +69,65 @@ export const THRESHOLDS = { watch: 0.75, risk: 0.9 };
    עזרי חישוב בסיסיים
    ============================================================ */
 
-export const num = (v) => {
-  const n = typeof v === 'number' ? v : parseFloat(String(v ?? '').replace(/[^\d.\-]/g, ''));
-  return Number.isFinite(n) ? n : 0;
-};
+/** סימני כיווניות סמויים שאקסל ודוחות בעברית שותלים סביב מספרים ותאריכים */
+const BIDI_RE = /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+export const stripBidi = (s) => String(s ?? '').replace(BIDI_RE, '');
+
+/** מפרידי אלפים ונקודה עשרונית: 1,234.5 · 1.234,5 · 1,5 */
+function plainDecimal(token) {
+  const t = token.replace(/[.,]+$/, '');
+  const dots = t.split('.').length - 1;
+  const commas = t.split(',').length - 1;
+  // כששניהם מופיעים, המפריד האחרון הוא העשרוני
+  if (dots && commas) return t.lastIndexOf('.') > t.lastIndexOf(',') ? t.replace(/,/g, '') : t.replace(/\./g, '').replace(/,/g, '.');
+  // פסיק יחיד עם ספרה או שתיים אחריו (או אחרי 0) הוא עשרוני; שלוש ספרות — אלפים
+  if (commas === 1 && (/,\d{1,2}$/.test(t) || /^0?,/.test(t))) return t.replace(',', '.');
+  if (commas) return t.replace(/,/g, '');
+  if (dots > 1 && /^\d{1,3}(\.\d{3})+$/.test(t)) return t.replace(/\./g, '');
+  return t;
+}
+
+/**
+ * קריאת מספר בכל צורה שמופיעה בדוחות, או null כשאין מספר: ‎₪1,234.5 · 1,5 · 7:30 (שעות:דקות) ·
+ * שלילי בכל כתיב: ‎-5 · −5 · 5- · (5).
+ */
+export function parseNumber(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  const s = stripBidi(v).replace(/[−–—]/g, '-').trim();
+  if (!/\d/.test(s)) return null;
+  if (/^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(s)) return Number(s);
+  const clock = /^(-)?(\d{1,5}):([0-5]\d)(?::([0-5]\d))?(-)?$/.exec(s);
+  if (clock) {
+    const h = Number(clock[2]) + Number(clock[3]) / 60 + Number(clock[4] || 0) / 3600;
+    return clock[1] || clock[5] ? -h : h;
+  }
+  // רווח בתור מפריד אלפים (1 234)
+  const joined = s.replace(/(\d)[\s\u00a0\u202f'](?=\d{3}(?!\d))/g, '$1');
+  const m = /[.,]?\d[\d.,]*/.exec(joined);
+  const n = parseFloat(plainDecimal(m[0]));
+  if (!Number.isFinite(n)) return null;
+  const bare = (t) => t.replace(/ש["״']?ח|nis|ils|[₪$€£%\s]/gi, '');
+  const before = bare(joined.slice(0, m.index));
+  const after = bare(joined.slice(m.index + m[0].length));
+  const negative = before === '-' || after === '-' || (before === '(' && after === ')');
+  return negative ? -n : n;
+}
+
+export const num = (v) => parseNumber(v) ?? 0;
+
+/**
+ * תא טקסט (CSV / PDF) → מספר, רק כשכל התא הוא מספר. מזהה שמתחיל ב-0 (טלפון, קוד תיק) נשאר טקסט,
+ * וכך גם שעות:דקות ומספר בסוגריים — `num` קורא אותם כשהם בעמודת מספרים.
+ */
+export function castCell(v) {
+  const s = stripBidi(v).trim();
+  if (!s) return null;
+  if (/^0\d+$/.test(s) || !/\d/.test(s) || !/^[-+−]?[\s₪]*[-+−]?[\d.,\s]+[\s₪]*$/.test(s)) return s;
+  // כמה נקודות שאינן אלפים = תאריך (1.5.2026) או מספר סעיף, לא מספר
+  const tight = s.replace(/[\s₪+−-]/g, '');
+  if (tight.split('.').length > 2 && !/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(tight)) return s;
+  return parseNumber(s) ?? s;
+}
 
 /**
  * תאריך מקומי (YYYY-MM-DD). `toISOString` מחזיר תאריך ב-UTC, ובשעון ישראל זה יום אחורה
@@ -103,16 +160,16 @@ export function fmtPct(ratio, decimals = 0) {
 }
 
 export function statusOf(util) {
-  if (!Number.isFinite(util)) return 'ok';
+  if (!Number.isFinite(util)) return 'none';   // שעות בלי תקציב — אין מול מה למדוד, וזה לא "תקין"
   if (util > 1) return 'over';
   if (util >= THRESHOLDS.risk) return 'risk';
   if (util >= THRESHOLDS.watch) return 'watch';
   return 'ok';
 }
 
-export const STATUS_LABEL = { ok: 'תקין', watch: 'לתשומת לב', risk: 'סיכון', over: 'חריגה' };
+export const STATUS_LABEL = { ok: 'תקין', watch: 'לתשומת לב', risk: 'סיכון', over: 'חריגה', none: 'אין תקציב' };
 
-/** ניצול כיחס: בפועל ÷ תקציב. תקציב 0 עם ביצוע = חריגה אינסופית */
+/** ניצול כיחס: בפועל ÷ תקציב. ביצוע בלי תקציב = Infinity, שמוצג כ"אין תקציב" (statusOf) */
 export const ratioOf = (actual, budget) => (budget > 0 ? actual / budget : (actual > 0 ? Infinity : 0));
 
 /* ============================================================
@@ -178,6 +235,22 @@ const TEAM_TAG_RULES = [
   [/ליטיגציה|ליטיג|litig|בורר/i, 'LIT'], [/רגולציה|regul/i, 'REG'], [/פרטיות|privacy|סייבר|data/i, 'PRIV'],
   [/הון סיכון|venture|vc/i, 'VC'], [/ניירות ערך|שוק ההון|securities|capital/i, 'SEC'],
 ];
+/**
+ * מקדם החריגה מוצג ונקלט **באחוזים** (20 = תוספת של 20%) ונשמר כשבר (0.2).
+ * ערך שנראה כמו השבר (0.2) נדחה עם הסבר ולא מנוחש — הוא היה מוחק את המקדם כמעט לגמרי.
+ * @returns {{value:number|null, error:string}} value=null ובלי error = שדה ריק
+ */
+export const MAX_FACTOR_PCT = 200;
+export const factorPct = (factor) => String(round2(num(factor) * 100));
+export function readFactorPct(text) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return { value: null, error: '' };
+  const pct = parseNumber(raw);
+  if (pct === null || pct < 0 || pct > MAX_FACTOR_PCT) return { value: null, error: `מקדם החריגה הוא באחוזים, בין 0 ל-${MAX_FACTOR_PCT}` };
+  if (pct > 0 && pct < 1) return { value: null, error: `מקדם החריגה הוא באחוזים — לתוספת של ${round2(pct * 100)}% יש להקליד ${round2(pct * 100)}` };
+  return { value: pct / 100, error: '' };
+}
+
 /** מנקה תגית: אותיות לטיניות גדולות, ספרות ו-&, עד 5 תווים */
 export const cleanTag = (s) => String(s ?? '').toUpperCase().replace(/[^A-Z0-9&]/g, '').slice(0, 5);
 export function defaultTeamTag(name) {
@@ -222,8 +295,8 @@ export function normalizePerson(p) {
   const name = String(p?.name ?? '').trim();
   return {
     id: p?.id || uid('per'),
-    // מפתח זהות מנורמל (ראה importer.personKey) — לחיפוש ולהתאמת כתיב
-    key: String(p?.key ?? '').trim(),
+    // מפתח זהות (personKey) — נגזר תמיד מהשם, כדי ששיפור בכללי הזיהוי יחול גם על רשומות קיימות
+    key: personKey(name) || String(p?.key ?? '').trim(),
     name,
     title: String(p?.title ?? ''),
     defaultTeamName: String(p?.defaultTeamName ?? ''),
@@ -253,7 +326,6 @@ export function normalizeDeal(d, i = 0) {
     agreedFee: num(d?.agreedFee),        // שכ"ט מוסכם / תקרה
     overrunFactor: d?.overrunFactor === undefined || d?.overrunFactor === null ? 0.2 : num(d.overrunFactor),
     rateCardId: d?.rateCardId || '',
-    vatRate: d?.vatRate === undefined || d?.vatRate === null ? 0.18 : num(d.vatRate),
     startDate: d?.startDate || '',
     targetDate: d?.targetDate || '',
     progressPct: Math.max(0, Math.min(100, num(d?.progressPct))),
@@ -262,6 +334,8 @@ export function normalizeDeal(d, i = 0) {
     // יעד שיעור רווחיות לעסקה — null = ברירת המחדל של המשרד (settings.costs.defaultTarget)
     targetMargin: d?.targetMargin === null || d?.targetMargin === undefined || d?.targetMargin === '' ? null : Math.max(0, Math.min(0.95, num(d.targetMargin))),
     profitScenarios: Array.isArray(d?.profitScenarios) ? d.profitScenarios.map(normalizeScenario) : [],
+    // שם תת-התיקייה של העסקה, כפי שנקבע בשמירת הקובץ הראשון — שינוי שם העסקה לא פותח תיקייה שנייה
+    folderName: String(d?.folderName ?? ''),
     order: Number.isFinite(d?.order) ? d.order : i,
     createdAt: d?.createdAt || new Date().toISOString(),
     updatedAt: d?.updatedAt || new Date().toISOString(),
@@ -307,6 +381,9 @@ export function normalizeEntry(e) {
  * `hours` הוא **תוספת לתקופה** (אפשר גם שלילי לתיקון); הסך המצטבר = סכום הרשומות.
  */
 export function normalizeProgress(p) {
+  const manual = p?.source !== 'import' && p?.source !== 'invoice';
+  // סך שהוקלד לפני שנשמר typedTotal: ההזנה הראשונה בשורה היא עצמה הסך
+  const legacyTotal = manual && !p?.onTop && (p?.note === 'הזנה ידנית' || p?.note === 'הועבר מהמעקב הקודם') ? num(p?.hours) : null;
   return {
     id: p?.id || uid('prg'),
     dealId: p?.dealId || '',
@@ -334,6 +411,13 @@ export function normalizeProgress(p) {
     allocPct: p?.allocPct === null || p?.allocPct === undefined || p?.allocPct === '' ? 100 : num(p.allocPct),
     sourceHours: p?.sourceHours === null || p?.sourceHours === undefined || p?.sourceHours === ''
       ? num(p?.hours) : num(p.sourceHours),
+    // כללי ההחלפה (ראה reconcileExecution):
+    // onTop — הזנה ידנית שנרשמה כשהמשתמש כבר ראה את הדוחות, ולכן נספרת בנוסף אליהם
+    onTop: manual && !!p?.onTop,
+    // typedTotal — הסך המצטבר שהוקלד בגיליון; hours הוא ההפרש ממה שנספר באותו רגע
+    typedTotal: p?.typedTotal === null || p?.typedTotal === undefined || p?.typedTotal === '' ? legacyTotal : num(p.typedTotal),
+    // cumulative — רשומה מדוח מצטבר: מכסה את כל מה שהיה בשורה עד התאריך שלה
+    cumulative: !!p?.cumulative,
     createdAt: p?.createdAt || new Date().toISOString(),
   };
 }
@@ -362,6 +446,8 @@ export function normalizeSplits(splits) {
 
 export const splitsTotal = (splits) => round2((splits || []).reduce((s, x) => s + num(x?.pct), 0));
 
+/** חלוקה מלאה: 100%, עם סטייה של עיגול (33.33% × 3 = 99.99%). החלוקה עצמה תמיד על כל השעות (allocateHours) */
+export const isFullSplit = (splits) => Math.abs(splitsTotal(splits) - 100) <= 0.05;
 
 /**
  * מחלק שעות לפי אחוזים בלי לאבד או להמציא שעות: החלוקה מעוגלת לאגורות
@@ -398,45 +484,205 @@ export const sourceRank = (s) => EXEC_SOURCES[s]?.rank || 1;
 export const sourceLabel = (s) => EXEC_SOURCES[s]?.label || 'הזנה ידנית';
 
 /**
- * מאחד את כל דיווחי הביצוע (מעקב + חשבונות) לרשימה אחת, ומסמן מה הוחלף.
- * @returns {Array} רשומות עם {lineId, teamId, person, date, hours, source, periodFrom, periodTo, superseded, supersededBy}
+ * מאחד את כל דיווחי הביצוע (מעקב + חשבונות) לרשימה אחת, ומסמן מה הוחלף. הכללים, לכל שורת תקציב:
+ *  1. חשבון מחליף דוח שעות של אותו אדם לאותה תקופה.
+ *  2. הזנה ידנית היא הערכה עד שמגיע קובץ: דוח או חשבון לאותו **חודש** מחליף אותה — גם כשאחד מהם בלי שם אדם.
+ *     דוח מצטבר מכסה את כל החודשים עד התאריך שלו.
+ *  3. הזנה שנרשמה כשהקובץ כבר היה במערכת (`onTop`) נספרת בנוסף אליו, עד שמגיע קובץ חדש יותר לאותו חודש.
+ *  4. סך שהוקלד בגיליון (`typedTotal`) הוא אמירה על המצטבר: קובץ מאוחר של חודשים קודמים נבלע בו ולא נוסף עליו.
+ * @returns {Array} הרשומות עם superseded/supersededBy. `hours` = כמה נספר, `enteredHours` = כמה נרשם.
  */
-export function reconcileExecution(records) {
+export function reconcileExecution(records, people = []) {
+  const identity = personIdentity(people);
   const list = (records || []).map((r) => ({
     ...r,
     hours: num(r.hours),
+    enteredHours: num(r.hours),
     periodFrom: r.periodFrom || r.date,
     periodTo: r.periodTo || r.date,
     superseded: false,
     supersededBy: '',
   }));
-
-  // מקבצים לפי שורת תקציב + אדם; בתוך כל קבוצה, תקופה שכוסתה ע"י מקור ודאי יותר מנטרלת את הישן
-  const groups = new Map();
+  const lines = new Map();
   for (const r of list) {
-    const key = `${r.lineId || `~team:${r.teamId || ''}`}|${normPerson(r.person)}`;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(r);
+    const key = r.lineId || `~team:${r.teamId || ''}`;
+    if (!lines.has(key)) lines.set(key, []);
+    lines.get(key).push(r);
   }
-  for (const group of groups.values()) {
-    const byRankDesc = [...group].sort((a, b) => sourceRank(b.source) - sourceRank(a.source));
-    for (const high of byRankDesc) {
-      if (high.superseded) continue;
-      for (const low of group) {
-        if (low === high || low.superseded) continue;
-        if (sourceRank(low.source) >= sourceRank(high.source)) continue;
-        // הרשומה הישנה נמצאת בתוך התקופה שהמקור החדש מכסה
-        if (low.date >= high.periodFrom && low.date <= high.periodTo) {
-          low.superseded = true;
-          low.supersededBy = sourceLabel(high.source);
-        }
-      }
-    }
-  }
+  for (const group of lines.values()) reconcileLine(group, identity);
   return list;
 }
 
-export const normPerson = (s) => String(s ?? '').trim().toLowerCase().replace(/["'׳״]/g, '').replace(/\s+/g, ' ');
+const monthOf = (date) => String(date || '').slice(0, 7);
+const madeAt = (r) => String(r.createdAt || '');
+const sumHours = (list) => list.reduce((s, r) => s + r.hours, 0);
+
+function reconcileLine(group, identity) {
+  const ids = lineIdentities(group, identity);
+  const who = new Map(group.map((r) => [r, ids.get(personKey(r.person)) || '']));
+  const idOf = (r) => who.get(r);
+  const replace = (low, high) => { low.superseded = true; low.supersededBy = sourceLabel(high.source); };
+
+  // כלל 1 — בין קבצים: לפי תקופת החיוב כשהיא ידועה בשניהם, אחרת לפי תאריך הביצוע
+  const files = group.filter((r) => sourceRank(r.source) > 1);
+  const samePeriod = (low, high) => (low.billPeriod && high.billPeriod
+    ? low.billPeriod === high.billPeriod
+    : low.date >= high.periodFrom && low.date <= high.periodTo);
+  for (const high of [...files].sort((a, b) => sourceRank(b.source) - sourceRank(a.source))) {
+    if (high.superseded) continue;
+    for (const low of files) {
+      if (low === high || low.superseded || sourceRank(low.source) >= sourceRank(high.source)) continue;
+      if (idOf(low) === idOf(high) && samePeriod(low, high)) replace(low, high);
+    }
+  }
+
+  // כללים 2–4 — הזנות ידניות, לפי סדר הזמן
+  const live = files.filter((r) => !r.superseded);
+  const coversMonth = (file, date) => {
+    const month = monthOf(date);
+    if (file.cumulative) return month <= monthOf(file.date);
+    if (file.billPeriod) return file.billPeriod === month;
+    return monthOf(file.periodFrom) <= month && month <= monthOf(file.periodTo);
+  };
+  // בשורת תקציב הזנה בלי שם היא של השורה כולה; בלי שורה אין לפי מה לשייך — נדרשת זהות מלאה
+  const samePerson = (m, file) => idOf(m) === idOf(file) || (!!m.lineId && (!idOf(m) || !idOf(file)));
+  const covers = (file, m) => {
+    if (!samePerson(m, file)) return false;
+    if (madeAt(m) <= madeAt(file)) return coversMonth(file, m.date);
+    if (m.onTop) return false;
+    // רישום ישן שנוסף אחרי הקובץ, לפני שנשמר onTop: הכלל שחל עליו אז, כדי שסכום קיים לא ישתנה
+    return idOf(m) === idOf(file) && m.date >= file.periodFrom && m.date <= file.periodTo;
+  };
+  const counted = [];
+  const manual = group.filter((r) => sourceRank(r.source) === 1)
+    .sort((a, b) => a.date.localeCompare(b.date) || madeAt(a).localeCompare(madeAt(b)));
+  for (const m of manual) {
+    const hit = live.find((file) => covers(file, m));
+    if (hit) { replace(m, hit); continue; }
+    if (m.typedTotal !== null && m.typedTotal !== undefined && m.hours > 0) {
+      const earlier = live.filter((f) => f.date <= m.date);
+      const known = sumHours(earlier) + sumHours(counted.filter((c) => madeAt(c) <= madeAt(m)));
+      const left = round2(Math.max(0, Math.min(m.hours, num(m.typedTotal) - known)));
+      if (left < m.hours && earlier.length) {
+        if (left) m.hours = left; else replace(m, earlier[earlier.length - 1]);
+      }
+    }
+    if (!m.superseded) counted.push(m);
+  }
+}
+
+/** מאחד כתיבים של אותו אדם בתוך שורה אחת: לפי ספריית האנשים, ואם אינו שם — לפי התאמה יחידה בין השמות שבשורה */
+function lineIdentities(group, identity) {
+  const keys = [...new Set(group.map((r) => personKey(r.person)).filter(Boolean))].sort((a, b) => b.length - a.length);
+  const ids = new Map();
+  for (const k of keys) {
+    const own = identity.ofKey(k);
+    const near = own === k ? fuzzyPersonMatch(k, keys.filter((x) => x !== k)) : null;
+    ids.set(k, near && ids.has(near.key) ? ids.get(near.key) : own);
+  }
+  return ids;
+}
+
+/* ============================================================
+   זהות של אדם — פונקציה אחת לייבוא, לחישוב ולספרייה
+   ============================================================ */
+
+/** נרמול טקסט להשוואה: אותיות קטנות, בלי גרשיים ובלי רווחים כפולים */
+export const normText = (s) => stripBidi(s).trim().toLowerCase().replace(/["'׳״]/g, '').replace(/\s+/g, ' ');
+
+const TITLES = 'עוד|עוהד|עורך דין|עורכת דין|דר|פרופ|מר|גב|adv|advocate|mr|mrs|ms|dr|prof';
+const TITLE_RE = new RegExp(`^(${TITLES})\\.?\\s+`);
+const TITLE_ONLY_RE = new RegExp(`^(${TITLES}|esq)\\.?$`);
+const TITLE_END_RE = /\s+(עוד|עוהד|adv|esq)\.?$/;
+const dropTitles = (s) => { let t = s; for (let i = 0; i < 2 && TITLE_RE.test(t); i++) t = t.replace(TITLE_RE, ''); return t; };
+
+/**
+ * מפתח זהות של אדם — כדי ש"עו"ד דנה כהן", "דנה כהן", "כהן, דנה" ו-"דנה כהן, עו"ד" יהיו אותו אדם.
+ */
+export function personKey(name) {
+  const raw = String(name ?? '');
+  let key = keyMemo.get(raw);
+  if (key === undefined) {
+    if (keyMemo.size > 5000) keyMemo.clear();
+    key = buildPersonKey(raw);
+    keyMemo.set(raw, key);
+  }
+  return key;
+}
+const keyMemo = new Map();   // אותם שמות חוזרים באלפי דיווחים, בכל חישוב
+function buildPersonKey(name) {
+  let s = dropTitles(normText(name));
+  if (!s) return '';
+  if (s.includes(',')) {
+    // "משפחה, פרטי" → "פרטי משפחה"; תואר אחרי פסיק אינו חלק מהשם
+    s = s.split(',').map((t) => t.trim()).filter((t) => t && !TITLE_ONLY_RE.test(t)).reverse().join(' ');
+    s = dropTitles(s);
+  }
+  return s.replace(TITLE_END_RE, '').replace(/[.,;:|]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+/** שם לתצוגה — בלי תואר ובלי היפוך "משפחה, פרטי" */
+export function personDisplay(name) {
+  let s = stripBidi(name).trim().replace(/\s+/g, ' ');
+  const withQuotes = (src) => src.replace('עוד', 'עו["\'׳״]?ד').replace('עוהד', 'עוה["\'׳״]?ד').replace('|גב|', '|גב[\'׳]?|').replace('|דר|', '|ד["\'׳״]?ר|').replace('|פרופ|', '|פרופ[\'׳]?|');
+  const start = new RegExp(withQuotes(TITLE_RE.source), 'i');
+  const only = new RegExp(withQuotes(TITLE_ONLY_RE.source), 'i');
+  const end = new RegExp(withQuotes(TITLE_END_RE.source), 'i');
+  const drop = (t) => { let x = t; for (let i = 0; i < 2 && start.test(x); i++) x = x.replace(start, ''); return x; };
+  s = drop(s);
+  if (s.includes(',')) s = drop(s.split(',').map((x) => x.trim()).filter((x) => x && !only.test(x)).reverse().join(' '));
+  return s.replace(end, '').trim();
+}
+
+/*
+ * תווית של שורת סיכום: סה"כ, סך הכל, סיכום ביניים, Total, Sub-total… גם כשיש אחריה טקסט ("סך הכל שעות").
+ * "סיכום" לבדו או עם מילת היקף בלבד — "סיכום פגישה" הוא תיאור של עבודה.
+ */
+const TOTALS_RE = /^(סהכ|סה כ|סך|סכום כולל|sub[ -]?totals?|grand totals?|totals?)([\s:.,()\-–—]|$)/;
+const SUMMARY_RE = /^סיכום(\s+(ביניים|כולל|כללי|חודשי|שעות|דוח))?\s*:?$/;
+export const isTotalsLabel = (text) => { const s = normText(text); return TOTALS_RE.test(s) || SUMMARY_RE.test(s); };
+
+const nameTokens = (key) => key.split(' ').filter(Boolean);
+
+/**
+ * כל המועמדים שמתאימים לשם, מהרמה הטובה ביותר שנמצאה: זהות מלאה, אותן מילים בסדר אחר,
+ * או ראשי תיבות ("מ. אברהמי" ↔ "משה אברהמי").
+ */
+export function personCandidates(key, candidateKeys) {
+  if (!key) return [];
+  const list = [...new Set(candidateKeys || [])].filter(Boolean);
+  if (list.includes(key)) return [key];
+  const a = nameTokens(key);
+  const sorted = (x) => [...x].sort().join(' ');
+  const same = list.filter((c) => sorted(nameTokens(c)) === sorted(a));
+  if (same.length) return same;
+  const initials = (x, y) => x.length === y.length
+    && x.every((t, i) => t === y[i] || ((t.length === 1 || y[i].length === 1) && t[0] === y[i][0]));
+  return list.filter((c) => { const b = nameTokens(c); return initials(a, b) || initials([...a].reverse(), b); });
+}
+
+/**
+ * התאמה מקורבת בין שם בדוח לשם מוכר — רק כשיש **מועמד יחיד**. "ד. כהן" מול דנה כהן ודוד כהן
+ * אינו מותאם לאף אחת מהן: המשתמש בוחר (ראה personCandidates).
+ * @returns {{key:string, exact:boolean}|null}
+ */
+export function fuzzyPersonMatch(key, candidateKeys) {
+  const hits = personCandidates(key, candidateKeys);
+  return hits.length === 1 ? { key: hits[0], exact: hits[0] === key } : null;
+}
+
+/**
+ * זהות לפי ספריית האנשים: כתיב שמוכר בה (השם או כתיב נוסף) → מזהה האדם; אחרת — מפתח השם.
+ * @returns {{of:(name)=>string, ofKey:(key)=>string}}
+ */
+export function personIdentity(people) {
+  const byKey = new Map();
+  const put = (key, id) => { if (key && !byKey.has(key)) byKey.set(key, id); };
+  for (const p of people || []) put(personKey(p.name) || p.key, p.id);
+  for (const p of people || []) for (const a of p.aliases || []) put(personKey(a), p.id);
+  const ofKey = (key) => byKey.get(key) || key || '';
+  return { ofKey, of: (name) => ofKey(personKey(name)) };
+}
 
 /* ============================================================
    מנוע החישוב
@@ -498,6 +744,8 @@ export function computeDeal({ deal, teams, entries, rateCard, progress: progress
   const rolesByName = roleNameMap(rateCard);
   const dealEntries = (entries || []).filter((e) => e.dealId === deal.id);
 
+  const identity = personIdentity(people);
+
   // שיוך רשומה לשורת תקציב כשהיא הגיעה בלי lineId (חשבונות ישנים, ייבוא לפי דרגה):
   // קודם לפי שם האדם בתוך הצוות, אחרת לפי הדרגה.
   const dealTeams = (teams || []).filter((t) => t.dealId === deal.id);
@@ -516,14 +764,8 @@ export function computeDeal({ deal, teams, entries, rateCard, progress: progress
     if (rec.lineId || rec.orphan) return rec.lineId;
     const team = dealTeams.find((t) => t.id === rec.teamId);
     if (!team) return '';
-    const byPerson = rec.person
-      ? team.lines.find((l) => {
-        const nm = peopleById.get(l.personId);
-        if (!nm) return false;
-        const target = normPerson(rec.person);
-        return normPerson(nm.name) === target || (nm.aliases || []).some((a) => normPerson(a) === target);
-      })
-      : null;
+    const who = rec.person ? identity.of(rec.person) : '';
+    const byPerson = who ? team.lines.find((l) => l.personId && l.personId === who) : null;
     const byRole = rec.roleId ? team.lines.find((l) => l.roleId === rec.roleId) : null;
     return (byPerson || byRole)?.id || '';
   };
@@ -538,9 +780,9 @@ export function computeDeal({ deal, teams, entries, rateCard, progress: progress
       billPeriod: e.billPeriod || '',
       periodFrom: e.periodFrom || (e.billPeriod ? `${e.billPeriod}-01` : e.date),
       periodTo: e.periodTo || (e.billPeriod ? monthEndISO(e.billPeriod) : e.date),
-      note: e.description, fileName: e.fileName, fileId: e.fileId, entryId: e.id,
+      note: e.description, fileName: e.fileName, fileId: e.fileId, entryId: e.id, createdAt: e.createdAt,
     })),
-  ].map(orphanOf).map((r) => ({ ...r, lineId: resolveLineId(r) })));
+  ].map(orphanOf).map((r) => ({ ...r, lineId: resolveLineId(r) })), people);
   const live = execution.filter((r) => !r.superseded);
 
   const hoursByLine = new Map();
@@ -673,12 +915,24 @@ export function computeDeal({ deal, teams, entries, rateCard, progress: progress
   const costUtil = ratioOf(actualCost, budgetCost);
   const progress = deal.progressPct / 100;
 
-  // תחזית לסיום (EAC): לפי התקדמות אם דווחה, אחרת לפי קצב זמן
+  /*
+   * תחזית לסיום (EAC): לפי התקדמות אם דווחה, אחרת לפי קצב הזמן. התחזית לעולם לא נמוכה ממה שכבר בוצע:
+   * עסקה פתוחה שתאריך היעד שלה עבר — הביצוע עצמו (והתראה), ועסקה שהסתיימה — הביצוע הוא הסוף.
+   */
+  const open = isOpenDeal(deal);
   const timePace = paceRatio(deal);
+  const overdue = open && !!deal.targetDate && deal.targetDate < todayISO();
   let eac = null, eacBasis = '';
   let eacHours = null;
-  if (progress > 0.02) { eac = round2(actualCost / progress); eacHours = round2(actualHours / progress); eacBasis = 'לפי התקדמות שדווחה'; }
-  else if (timePace && timePace > 0.02 && actualCost > 0) { eac = round2(actualCost / timePace); eacHours = round2(actualHours / timePace); eacBasis = 'לפי קצב לוח הזמנים'; }
+  const forecast = (share, basis) => {
+    eac = round2(actualCost / share); eacHours = round2(actualHours / share); eacBasis = basis;
+  };
+  if (actualHours > 0) {
+    if (!open) forecast(1, 'העסקה הסתיימה — הביצוע בפועל');
+    else if (progress > 0.02) forecast(progress, 'לפי התקדמות שדווחה');
+    else if (overdue) forecast(1, 'תאריך היעד עבר — הביצוע עד היום');
+    else if (timePace && timePace > 0.02) forecast(Math.min(1, timePace), 'לפי קצב לוח הזמנים');
+  }
   const eacVariance = eac === null ? null : round2(budgetCost - eac);
   const eacHoursVariance = eacHours === null ? null : round2(budgetHours - eacHours);
 
@@ -781,12 +1035,12 @@ export function computeDeal({ deal, teams, entries, rateCard, progress: progress
     capBudget, capActual, effectiveRates, realizedRate, realized,
     actualSeniorHours: round2(actualSeniorHours), actualSeniorCost: round2(actualSeniorCost),
     eac, eacHours, eacBasis, eacVariance, eacHoursVariance,
-    timePace, progress,
+    timePace, progress, overdue,
     agreedFee: agreed, hasFee, margin, marginPct, feeUtil,
     byRole: byRoleRows,
     // התראות לפי יחידה — כל התראה מנוסחת ונמדדת ביחידה שעל המסך (שעות או ₪), בלי לערבב
     alerts: buildAlerts({
-      teamRows, progress, feeUtil, capBudget, unassignedHours,
+      teamRows, progress, feeUtil, capBudget, unassignedHours, open, overdue, targetDate: deal.targetDate,
       hours: { util, actual: actualHours, budget: budgetHours, eac: eacHours },
       money: { util: costUtil, actual: actualCost, budget: budgetCost, eac },
     }),
@@ -832,6 +1086,20 @@ export function agreedTotal(deal) {
   return round2(fee * Math.max(1, monthsBetween(deal.startDate, deal.targetDate)));
 }
 
+/** שם השכ"ט הכולל לפי מודל העסקה: תקרה, סכום קבוע או סך הריטיינר */
+export const feeLabelOf = (deal) => FEE_MODELS.find((f) => f.id === deal?.feeModel)?.total || 'שכ"ט מוסכם';
+
+/** מה הסכום שהוזן אומר במודל שנבחר. אותו מספר הוא תקרה, סכום מלא או סכום חודשי — ומוצג מתחת לשדה */
+export function feeNoteOf(deal) {
+  const fee = num(deal?.agreedFee);
+  if (!deal || deal.feeModel === 'hourly') return '';
+  if (!(fee > 0)) return 'עוד לא הוזן סכום, ולכן הרווחיות מחושבת לפי שווי השעות.';
+  if (deal.feeModel !== 'retainer') return '';
+  const months = monthsBetween(deal.startDate, deal.targetDate);
+  if (!months) return `${fmtMoney(fee)} לחודש. מספר החודשים נקבע לפי תאריך הפתיחה ותאריך היעד, ועד שיוזנו שניהם נספר חודש אחד.`;
+  return `${fmtMoney(fee)} לחודש × ${months === 1 ? 'חודש אחד' : `${months} חודשים`} = ${fmtMoney(agreedTotal(deal))}`;
+}
+
 /** יחס התקדמות בזמן (0..1) לפי תאריכי העסקה */
 export function paceRatio(deal, today = new Date()) {
   if (!deal.startDate || !deal.targetDate) return null;
@@ -852,7 +1120,7 @@ function baselineDelta(deal, budgetCost) {
  * התראה מנוסחת ביחידה של המסך: בלי "18 שעות (₪5,690)" באותו משפט.
  * כל פריט: { level, kind, teamId?, text }. `teamId` מאפשר לקפוץ מההתראה לצוות.
  */
-function buildAlerts({ teamRows, progress, feeUtil, capBudget, unassignedHours, hours, money }) {
+function buildAlerts({ teamRows, progress, feeUtil, capBudget, unassignedHours, open, overdue, targetDate, hours, money }) {
   const H = (n) => `${fmtHours(n)} שעות`;
   const units = {
     hours: { m: hours, fmt: H, util: (x) => x.util, act: (x) => x.actualHours, bud: (x) => x.budgetHours, of: 'משעות התקציב' },
@@ -871,10 +1139,15 @@ function buildAlerts({ teamRows, progress, feeUtil, capBudget, unassignedHours, 
       list.push({ level: 'over', kind: 'deal', text: `העסקה חרגה ב-${u.fmt(m.actual - m.budget)} מעל התקציב.` });
     } else if (m.budget > 0 && m.util >= THRESHOLDS.risk) {
       list.push({ level: 'risk', kind: 'deal', text: `נוצלו ${fmtPct(m.util)} ${u.of} — נותרו ${u.fmt(m.budget - m.actual)}.` });
+    } else if (!(m.budget > 0) && m.actual > 0) {
+      list.push({ level: 'watch', kind: 'nobudget', text: `דווחו ${u.fmt(m.actual)}, ולא הוגדר תקציב לעסקה.` });
     }
     for (const t of teamRows) {
       const tu = u.util(t);
-      if (tu > 1) list.push({ level: 'over', kind: 'team', teamId: t.id, text: `הצוות "${t.name}" חרג ב-${u.fmt(u.act(t) - u.bud(t))}.` });
+      // שעות בלי תקציב אינן "חריגה" — אין מול מה למדוד. כשלכל העסקה אין תקציב, ההתראה שלמעלה מספיקה
+      if (!Number.isFinite(tu)) {
+        if (m.budget > 0) list.push({ level: 'watch', kind: 'nobudget', teamId: t.id, text: `לצוות "${t.name}" דווחו ${u.fmt(u.act(t))}, ולא הוגדר לו תקציב.` });
+      } else if (tu > 1) list.push({ level: 'over', kind: 'team', teamId: t.id, text: `הצוות "${t.name}" חרג ב-${u.fmt(u.act(t) - u.bud(t))}.` });
       else if (tu >= THRESHOLDS.risk) list.push({ level: 'risk', kind: 'team', teamId: t.id, text: `הצוות "${t.name}" ניצל ${fmtPct(tu)} ${u.of}.` });
       for (const l of t.lines) {
         if (u.bud(l) > 0 && u.act(l) > u.bud(l)) {
@@ -883,13 +1156,16 @@ function buildAlerts({ teamRows, progress, feeUtil, capBudget, unassignedHours, 
         }
       }
     }
-    if (m.eac !== null && m.eac !== undefined && m.budget > 0 && m.eac > m.budget * 1.05) {
+    if (overdue) {
+      list.push({ level: 'watch', kind: 'overdue', text: `תאריך היעד (${targetDate.split('-').reverse().join('/')}) עבר והעסקה פתוחה — עדכן תאריך יעד או סגור אותה.${progress > 0.02 ? '' : ' עד אז התחזית היא הביצוע עצמו.'}` });
+    }
+    if (open && m.eac !== null && m.eac !== undefined && m.budget > 0 && m.eac > m.budget * 1.05) {
       list.push({ level: 'risk', kind: 'eac', text: `התחזית לסיום ${u.fmt(m.eac)} — ${u.fmt(m.eac - m.budget)} מעל התקציב.` });
     }
     if (feeUtil !== null && feeUtil > 1) {
       list.push({ level: 'over', kind: 'fee', text: `הביצוע עבר את שכר הטרחה המוסכם (${fmtPct(feeUtil)}).` });
     }
-    if (progress > 0 && m.budget > 0 && m.util > progress + 0.15) {
+    if (open && progress > 0 && m.budget > 0 && m.util > progress + 0.15) {
       list.push({ level: 'watch', kind: 'pace', text: `קצב השריפה מקדים את ההתקדמות: ${fmtPct(m.util)} ${u.of} מול ${fmtPct(progress)} התקדמות.` });
     }
     if (unassignedHours > 0) {
@@ -1150,24 +1426,30 @@ export function aggregateByKind(snapshot) {
 /** סיכום תיק העסקאות (לתצוגת הסקירה). הספירה של חריגה/סיכון — לכל יחידה בנפרד */
 export function computePortfolio(snapshots) {
   const t = {
-    budgetCost: 0, actualCost: 0, actualHours: 0, budgetHours: 0, agreedFee: 0,
+    budgetCost: 0, actualCost: 0, actualHours: 0, budgetHours: 0,
+    // שכ"ט מוסכם — רק של עסקאות שיש להן כזה, ומולו הביצוע של אותן עסקאות בלבד
+    agreedFee: 0, feeCost: 0, feeDeals: 0,
+    // ביצוע של עסקאות בלי תקציב: אין מול מה למדוד אותו, ולכן הוא לא נספר בניצול של האחרות
+    looseHours: 0, looseCost: 0,
     deals: snapshots.length, over: 0, risk: 0,
     byUnit: { hours: { over: 0, risk: 0 }, money: { over: 0, risk: 0 } },
   };
   for (const s of snapshots) {
     t.budgetCost += s.budgetCost; t.actualCost += s.actualCost;
     t.actualHours += s.actualHours; t.budgetHours += s.budgetHours;
-    t.agreedFee += s.agreedFee;
+    if (s.hasFee) { t.agreedFee += s.agreedFee; t.feeCost += s.actualCost; t.feeDeals += 1; }
+    if (!(s.budgetHours > 0)) t.looseHours += s.actualHours;
+    if (!(s.budgetCost > 0)) t.looseCost += s.actualCost;
     for (const [unit, st] of [['hours', s.status], ['money', s.costStatus]]) {
       if (st === 'over') t.byUnit[unit].over += 1;
       else if (st === 'risk') t.byUnit[unit].risk += 1;
     }
   }
   t.over = t.byUnit.hours.over; t.risk = t.byUnit.hours.risk;
-  t.util = t.budgetHours > 0 ? t.actualHours / t.budgetHours : 0;
-  t.costUtil = t.budgetCost > 0 ? t.actualCost / t.budgetCost : 0;
-  t.remainingCost = round2(t.budgetCost - t.actualCost);
-  t.remainingHours = round2(t.budgetHours - t.actualHours);
+  t.util = ratioOf(t.actualHours - t.looseHours, t.budgetHours);
+  t.costUtil = ratioOf(t.actualCost - t.looseCost, t.budgetCost);
+  t.remainingCost = round2(t.budgetCost - (t.actualCost - t.looseCost));
+  t.remainingHours = round2(t.budgetHours - (t.actualHours - t.looseHours));
   return t;
 }
 
@@ -1221,8 +1503,9 @@ export function progressByPeriod(snapshot, period = 'week') {
  * רווחיות — הכנסה מול עלות פנימית
  * ------------------------------------------------------------
  * עלות פנימית לשעה (עלות מלאה, כולל תקורה): לפי הדרגה, אלא אם לאיש הצוות יש עלות אישית בספרייה.
- * הכנסה = שווי השעות (שעות × תעריף), עד התקרה / השכ"ט המוסכם: מרגע שהשווי עובר אותה ההכנסה נעצרת
- * והעלויות ממשיכות להצטבר. בשעתי — אין תקרה וההכנסה היא השווי.
+ * הכנסה = **מה שהלקוח משלם**, לפי מודל שכר הטרחה (revenueRule):
+ *   שעתי — שווי השעות (שעות × תעריף) · שעתי עם תקרה — שווי השעות, עד התקרה ·
+ *   פיקס — מלוא השכ"ט, בלי קשר למספר השעות · ריטיינר — הסכום החודשי × חודשי העסקה (ו"עד היום" — החודשים שחלפו).
  * שעות "ללא שיוך" אינן מתומחרות (אין להן דרגה) — לא נכנסות לא להכנסה ולא לעלות, כמו בשאר המערכת.
  * ============================================================ */
 
@@ -1272,20 +1555,41 @@ export function profitLines(snap, { costs, people }) {
   }));
 }
 
+/** חודשי הריטיינר שכבר חלפו (כולל החודש הנוכחי), עד סוף העסקה. עסקה שהסתיימה — כולם */
+export function retainerMonthsSoFar(deal, today = todayISO()) {
+  const total = Math.max(1, monthsBetween(deal.startDate, deal.targetDate));
+  if (!isOpenDeal(deal) || !deal.startDate) return total;
+  if (deal.startDate > today) return 0;
+  return Math.min(total, Math.max(1, monthsBetween(deal.startDate, today)));
+}
+
+/**
+ * כלל ההכנסה של העסקה בבסיס נתון:
+ *  value — שווי השעות · cap — שווי השעות עד `fee` · flat — `fee` קבוע, בלי קשר לשעות.
+ */
+export function revenueRule(deal, key = 'plan') {
+  const fee = agreedTotal(deal);
+  if (deal.feeModel === 'hourly' || !(fee > 0)) return { mode: 'value', fee: 0 };
+  if (deal.feeModel === 'capped') return { mode: 'cap', fee };
+  if (deal.feeModel === 'retainer' && key === 'actual') return { mode: 'flat', fee: round2(num(deal.agreedFee) * retainerMonthsSoFar(deal)) };
+  return { mode: 'flat', fee };
+}
+
 /** סיכום בסיס אחד (plan / actual / eac / sim) */
-export function profitTotals(lines, key, { cap = Infinity, writeOff = 0, target = 0.4 } = {}) {
+export function profitTotals(lines, key, { mode = 'value', fee = 0, writeOff = 0, target = 0.4 } = {}) {
   let hours = 0, value = 0, cost = 0;
   for (const l of lines) {
     const h = num(l[key]);
     hours += h; value += h * l.rate; cost += h * (l.costRate || 0);
   }
-  const gross = Math.min(value, cap);
+  const gross = mode === 'flat' ? fee : mode === 'cap' ? Math.min(value, fee) : value;
   const revenue = gross * (1 - writeOff);
   const profit = revenue - cost;
   return {
     hours: round2(hours), value: round2(value), cost: round2(cost), revenue: round2(revenue), profit: round2(profit),
     margin: revenue > 0 ? profit / revenue : null,
-    capped: Number.isFinite(cap) && value > cap,
+    // שווי השעות עבר את מה שהלקוח משלם — מכאן כל שעה נוספת היא עלות בלי הכנסה
+    capped: mode !== 'value' && value > fee,
     // ההכנסה הנדרשת כדי שהרווחיות תעמוד ביעד (לפני הנחה/מחיקה — מתוקן אליה)
     required: target < 1 ? round2(cost / (1 - target) / (1 - writeOff || 1)) : null,
     avgCost: hours > 0 ? cost / hours : 0,
@@ -1352,19 +1656,19 @@ export function computeProfit(snap, { costs: rawCosts, people, target: targetOve
   const costs = normalizeCosts(rawCosts);
   const deal = snap.deal;
   const target = targetOverride ?? dealTarget(deal, costs);
-  const hasCap = deal.feeModel !== 'hourly' && snap.agreedFee > 0;
-  const cap = hasCap ? snap.agreedFee : Infinity;
+  const { mode, fee } = revenueRule(deal, 'eac');
+  const hasFee = mode !== 'value';
   const lines = profitLines(snap, { costs, people });
-  const opt = { cap, target };
+  const totalsOf = (key) => profitTotals(lines, key, { ...revenueRule(deal, key), target });
 
   const relevant = lines.filter((l) => l.plan > 0 || l.actual > 0);
   const missing = relevant.filter((l) => l.costRate === null);
   const configured = relevant.length > 0 && missing.length < relevant.length;
 
   const bases = {
-    plan: profitTotals(lines, 'plan', opt),
-    actual: profitTotals(lines, 'actual', opt),
-    eac: lines.some((l) => l.eac !== null) ? profitTotals(lines, 'eac', opt) : null,
+    plan: totalsOf('plan'),
+    actual: totalsOf('actual'),
+    eac: lines.some((l) => l.eac !== null) ? totalsOf('eac') : null,
   };
   const mainKey = bases.eac ? 'eac' : 'plan';
   const main = bases[mainKey];
@@ -1376,31 +1680,40 @@ export function computeProfit(snap, { costs: rawCosts, people, target: targetOve
     { id: 'over10', name: 'חריגה נוספת 10%', desc: 'השעות שנותרו × 1.1', sc: { remainingFactor: 1.1 } }];
   if (top && mid && top.id !== mid.id) presets.push({ id: 'lev1', name: `מינוף — 40% משעות ${top.name} ל${mid.name}`, desc: 'בשעות שנותרו', sc: { shifts: [{ from: top.id, to: mid.id, pct: 0.4 }] } });
   if (ladder.length > 2 && mid.id !== low.id) presets.push({ id: 'lev2', name: `מינוף — 30% משעות ${mid.name} ל${low.name}`, desc: 'בשעות שנותרו', sc: { shifts: [{ from: mid.id, to: low.id, pct: 0.3 }] } });
-  if (hasCap && main.required && main.required > cap) presets.push({ id: 'fee', name: `הגדלת התקרה ל-${fmtMoney(main.required)}`, desc: main.required > main.value ? 'לבדה — ההכנסה נעצרת בשווי השעות' : 'השכ"ט הנדרש ליעד', sc: { fee: main.required } });
+  const months = deal.feeModel === 'retainer' ? Math.max(1, monthsBetween(deal.startDate, deal.targetDate)) : 0;
+  if (hasFee && main.required && main.required > fee) {
+    presets.push(mode === 'cap'
+      ? { id: 'fee', name: `הגדלת התקרה ל-${fmtMoney(main.required)}`, desc: main.required > main.value ? 'לבדה — ההכנסה נעצרת בשווי השעות' : 'התקרה הנדרשת ליעד', sc: { fee: main.required } }
+      : { id: 'fee', name: `שכ"ט של ${fmtMoney(main.required)}`, desc: months ? `${fmtMoney(main.required / months)} לחודש — הנדרש ליעד` : 'השכ"ט הנדרש ליעד', sc: { fee: main.required } });
+  }
 
   const runScenario = (sc) => {
     const simLines = applyScenario(lines, sc, mainKey);
-    const fee = sc.fee ? num(sc.fee) : null;
-    return { lines: simLines, totals: profitTotals(simLines, 'sim', { cap: fee ? fee : cap, writeOff: num(sc.writeOff), target }) };
+    // סכום לבדיקה: בעסקה עם תקרה הוא תקרה אחרת; בכל מודל אחר — שכ"ט קבוע
+    const rule = num(sc.fee) > 0 ? { mode: mode === 'cap' ? 'cap' : 'flat', fee: num(sc.fee) } : { mode, fee };
+    return { lines: simLines, totals: profitTotals(simLines, 'sim', { ...rule, writeOff: num(sc.writeOff), target }) };
   };
   const scenarioRows = [...presets.map((p) => ({ ...p, preset: true })), ...(scenarios || []).map((s) => ({ id: s.id, name: s.name, desc: describeScenario(s, snap.rateCard), sc: s, preset: false }))]
-    .map((s) => ({ ...s, ...runScenario(s.sc), fee: s.sc.fee ? num(s.sc.fee) : cap }));
+    .map((s) => ({ ...s, ...runScenario(s.sc), fee: s.sc.fee ? num(s.sc.fee) : fee }));
 
   // מנופים — מהבסיס הראשי (תחזית לסיום, ואם אין — תקציב)
   const lev = scenarioRows.find((s) => s.id === 'lev1');
   const levers = {
     fee: { required: main.required, delta: main.required === null ? null : round2(main.required - main.revenue) },
     rate: main.hours > 0 && main.required ? { current: main.revenue / main.hours, required: main.required / main.hours } : null,
-    hoursCap: hasCap && main.avgCost > 0 ? (() => {
-      const maxHours = (cap * (1 - target)) / main.avgCost;
+    hoursCap: hasFee && main.avgCost > 0 ? (() => {
+      const maxHours = (fee * (1 - target)) / main.avgCost;
       return { maxHours: round2(maxHours), remainingAllowed: round2(maxHours - bases.actual.hours), remainingPlanned: round2(main.hours - bases.actual.hours) };
     })() : null,
     leverage: lev ? { name: lev.name, margin: lev.totals.margin, delta: lev.totals.margin === null || main.margin === null ? null : lev.totals.margin - main.margin } : null,
-    breakEven: hasCap && main.avgCost > 0 ? { hours: round2(cap / main.avgCost), cushion: round2(cap / main.avgCost - main.hours) } : null,
+    breakEven: hasFee && main.avgCost > 0 ? { hours: round2(fee / main.avgCost), cushion: round2(fee / main.avgCost - main.hours) } : null,
   };
 
   return {
-    deal, costs, target, warnPts: costs.warnPts, hasCap, cap, feeModel: deal.feeModel,
+    deal, costs, target, warnPts: costs.warnPts, feeModel: deal.feeModel,
+    // mode: value / cap / flat (revenueRule) · fee: מה שהלקוח משלם על כל העסקה · months: חודשי הריטיינר
+    mode, fee, hasFee, months, monthsSoFar: months ? retainerMonthsSoFar(deal) : 0,
+    feeMissing: deal.feeModel !== 'hourly' && !hasFee,
     configured, missing, lines, bases, mainKey, main, ladder, scenarios: scenarioRows, levers, runScenario,
     breakdown: (k, by) => profitBreakdown(lines, k, by, bases[k] || main),
     unassignedHours: snap.unassignedHours || 0,

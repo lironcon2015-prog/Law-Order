@@ -2,12 +2,12 @@
 // כל מוטציה מעדכנת את המטמון בזיכרון ומודיעה למאזין (רינדור + סימון "לא מסונכרן").
 
 import * as db from './db.js';
-import { personKey, personDisplay, fuzzyPersonMatch } from './importer.js';
 import {
   normalizeDeal, normalizeTeam, normalizeEntry, normalizeRateCard, normalizeProgress, normalizePerson,
   DEFAULT_ROLES, DEFAULT_TEAM_NAMES, buildTeamFromTemplate, uid, computeDeal,
   roleMap, roleNameMap, normRoleName, resolveLineRole, num, round2,
   normalizeSplits, splitsTotal, allocateHours, todayISO,
+  personKey, personDisplay, personIdentity, fuzzyPersonMatch,
 } from './model.js';
 
 /* ---------- מטמון בזיכרון ---------- */
@@ -37,18 +37,33 @@ function notify(kind) {
    טעינה
    ============================================================ */
 
+const DATA_STORES = ['deals', 'teams', 'entries', 'rateCards', 'settings', 'progress', 'people'];
+
+function fillCache(raw) {
+  cache.deals = raw.deals.map(normalizeDeal).sort((a, b) => a.order - b.order);
+  cache.teams = raw.teams.map(normalizeTeam);
+  cache.entries = raw.entries.map(normalizeEntry);
+  cache.rateCards = raw.rateCards.map(normalizeRateCard);
+  cache.settings = Object.fromEntries(raw.settings.map((s) => [s.key, s.value]));
+  cache.progress = raw.progress.map(normalizeProgress);
+  cache.people = raw.people.map(normalizePerson);
+}
+
+/**
+ * רענון הזיכרון אחרי שחלון אחר כתב למסד — קריאה בלבד, בלי מיגרציות (כבר נעשו בחלון שכתב).
+ * @returns {boolean} false = כתיבה של החלון הזה עוד בדרך; לנסות שוב
+ */
+export async function reloadCache() {
+  const before = db.writeState();
+  if (before.pending) return false;
+  const raw = await db.readStores(DATA_STORES);
+  if (db.writeState().started !== before.started) return false;
+  fillCache(raw);
+  return true;
+}
+
 export async function loadAll() {
-  const [deals, teams, entries, rateCards, settings, progress, people] = await Promise.all([
-    db.getAll('deals'), db.getAll('teams'), db.getAll('entries'),
-    db.getAll('rateCards'), db.getAll('settings'), db.getAll('progress'), db.getAll('people'),
-  ]);
-  cache.deals = (deals || []).map(normalizeDeal).sort((a, b) => a.order - b.order);
-  cache.teams = (teams || []).map(normalizeTeam);
-  cache.entries = (entries || []).map(normalizeEntry);
-  cache.rateCards = (rateCards || []).map(normalizeRateCard);
-  cache.settings = Object.fromEntries((settings || []).map((s) => [s.key, s.value]));
-  cache.progress = (progress || []).map(normalizeProgress);
-  cache.people = (people || []).map(normalizePerson);
+  fillCache(await db.readStores(DATA_STORES));
   await migrateManualHours();
   await migratePeopleDirectory();
 
@@ -109,6 +124,25 @@ async function backfillLineRoleNames() {
     if (changed) dirty.push(team);
   }
   if (dirty.length) await db.putMany('teams', dirty);
+}
+
+/**
+ * שינוי שנשמר בחלון אחר של המערכת: הזיכרון מתרענן מיד, גם באמצע הקלדה — כל שמירה כותבת רשומה שלמה,
+ * וחלון עם עותק ישן היה דורס את מה שנערך בחלון השני. `onChange` מחליט מתי נוח לצייר מחדש.
+ */
+export function watchOtherWindows(onChange) {
+  let timer = null;
+  const refresh = async () => {
+    try {
+      if (await reloadCache()) onChange();
+      else timer = setTimeout(refresh, 100);
+    } catch (err) { console.warn('רענון מחלון אחר נכשל', err); }
+  };
+  db.onRemoteWrite((stores) => {
+    if (!DATA_STORES.some((s) => stores.has(s))) return;
+    clearTimeout(timer);
+    timer = setTimeout(refresh, 0);
+  });
 }
 
 /* ============================================================
@@ -172,6 +206,28 @@ export function personNameOf(id) {
   return personById(id)?.name || '';
 }
 
+/**
+ * מפתח אחד לכל אדם בדוחות, בשיוכים ובאלוקציה: המפתח שבספרייה, גם כשבדוח מופיע כתיב נוסף שלו (alias).
+ * מחזיר פונקציה (name → key), כי היא מופעלת על אלפי רשומות.
+ */
+export function personKeyer() {
+  const { of } = personIdentity(cache.people);
+  const keyById = new Map(cache.people.map((p) => [p.id, p.key]));
+  return (name) => { const id = of(name); return keyById.get(id) || id; };
+}
+
+/** מפה שמורה { מפתח אדם → ערך } כשהמפתחות מיושרים לספרייה הנוכחית (כתיב שמוזג, כללי זיהוי שהשתנו) */
+function byPersonKey(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object') return out;
+  const keyOf = personKeyer();
+  for (const [key, value] of Object.entries(raw)) {
+    const k = keyOf(key) || key;
+    if (!(k in out) || k === key) out[k] = value;
+  }
+  return out;
+}
+
 /** התאמה לפי מפתח זהות או לפי alias — הבסיס לחיפוש בחלון הבחירה ולייבוא */
 export function findPersonByName(name) {
   const key = personKey(name);
@@ -184,9 +240,13 @@ export function findPersonByName(name) {
 export async function savePerson(patch) {
   const existing = patch.id ? personById(patch.id) : null;
   const name = String(patch.name ?? existing?.name ?? '').trim();
+  // תיקון או השלמה של שם ("דנה" → "דנה כהן"): השם הקודם נשמר ככתיב נוסף, כי הוא מופיע בדיווחים שכבר נרשמו
+  const words = (s) => personKey(s).split(' ').filter(Boolean);
+  const renamed = existing && personKey(name) !== existing.key && words(existing.name).some((w) => words(name).includes(w));
   const person = normalizePerson({
     ...(existing || {}), ...patch,
-    name, key: personKey(name) || existing?.key || '',
+    name,
+    aliases: [...(patch.aliases ?? existing?.aliases ?? []), ...(renamed ? [existing.name] : [])].filter((a) => a !== name),
     updatedAt: new Date().toISOString(),
   });
   const i = cache.people.findIndex((p) => p.id === person.id);
@@ -220,6 +280,13 @@ export function personUsage(personId) {
 export async function deletePerson(personId) {
   const usage = personUsage(personId);
   if (usage.lines) return { ok: false, usage };
+  // גם מזיכרון השיוכים — ממנו נבנית הספרייה בטעינה, והאדם היה חוזר
+  const key = personById(personId)?.key;
+  const memory = getPeopleMemory();
+  if (memory[key] && !cache.people.some((p) => p.id !== personId && p.key === key)) {
+    delete memory[key];
+    await setSetting('peopleTeams', memory);
+  }
   cache.people = cache.people.filter((p) => p.id !== personId);
   await db.remove('people', personId);
   notify('people');
@@ -243,6 +310,9 @@ export async function mergePeople(keepId, dropId) {
     defaultTeamName: keep.defaultTeamName || drop.defaultTeamName,
     email: keep.email || drop.email,
     phone: keep.phone || drop.phone,
+    cost: keep.cost ?? drop.cost,
+    notes: [...new Set([keep.notes, drop.notes].map((s) => s.trim()).filter(Boolean))].join('\n'),
+    active: keep.active || drop.active,
     aliases: [...new Set([...keep.aliases, ...drop.aliases, drop.name])],
   });
   cache.people = cache.people.filter((p) => p.id !== dropId);
@@ -268,8 +338,8 @@ export function suggestPeopleMerges() {
   return out.slice(0, 12);
 }
 
-/** מי משויך לעסקה, ומאיזה מקור — לייצוא אנשי הקשר של העסקה */
-export function dealContacts(dealId) {
+/** מי משויך לעסקה, מאיזה מקור, וכמה שעות שלו נספרות בתקציב — לייצוא אנשי הקשר של העסקה */
+export function dealContacts(dealId, snap = snapshotOf(dealId)) {
   const found = new Map();
   const add = (person, source, hours = 0, teamName = '') => {
     if (!person) return;
@@ -279,15 +349,19 @@ export function dealContacts(dealId) {
     if (teamName) cur.teams.add(teamName);
     found.set(person.id, cur);
   };
+  const ownerOf = new Map();   // שורת תקציב → האדם שלה
   for (const team of teamsOf(dealId)) {
     for (const line of team.lines) {
       if (!line.personId) continue;
-      add(personById(line.personId), 'שורת תקציב', manualHoursOfLine(line.id), team.name);
+      ownerOf.set(line.id, line.personId);
+      add(personById(line.personId), 'שורת תקציב', 0, team.name);
     }
     if (String(team.lead || '').trim()) add(findPersonByName(team.lead), 'אחראי צוות', 0, team.name);
   }
-  for (const rec of progressOf(dealId)) if (rec.person) add(findPersonByName(rec.person), 'דיווח שעות', 0);
-  for (const e of entriesOf(dealId)) if (e.person) add(findPersonByName(e.person), 'חשבון', 0);
+  for (const rec of snap?.execution || []) {
+    const person = findPersonByName(rec.person) || (rec.person ? null : personById(ownerOf.get(rec.lineId)));
+    add(person, rec.source === 'invoice' ? 'חשבון' : 'דיווח שעות', rec.superseded ? 0 : rec.hours);
+  }
   return [...found.values()]
     .map((x) => ({ ...x, sources: [...x.sources], teams: [...x.teams] }))
     .sort((a, b) => b.hours - a.hours || a.person.name.localeCompare(b.person.name, 'he'));
@@ -337,7 +411,9 @@ export async function restorePeople(snapshot) {
  */
 async function migratePeopleDirectory() {
   const memory = getPeopleMemory();
-  const byKey = new Map(cache.people.map((p) => [p.key, p]));
+  // גם לפי כתיב נוסף — אחרת אדם שמוזג לרשומה אחרת היה נוצר מחדש בכל טעינה
+  const byKey = new Map(cache.people.flatMap((p) => p.aliases.map((a) => [personKey(a), p])));
+  for (const p of cache.people) byKey.set(p.key, p);
   const created = [];
   const ensure = (rawName, hints = {}) => {
     const name = personDisplay(rawName);
@@ -391,20 +467,7 @@ export function progressOf(dealId) {
   return cache.progress.filter((p) => p.dealId === dealId);
 }
 
-export function progressOfLine(lineId) {
-  return cache.progress.filter((p) => p.lineId === lineId);
-}
-
 /** תקופות החיוב שכבר יובאו לעסקה (YYYY-MM) */
-export function billPeriodsOf(dealId) {
-  return [...new Set(progressOf(dealId).map((p) => p.billPeriod).filter(Boolean))].sort();
-}
-
-/** סך השעות שדווחו לשורה */
-export function manualHoursOfLine(lineId) {
-  return round2(progressOfLine(lineId).reduce((s, p) => s + num(p.hours), 0));
-}
-
 export async function addProgress(patch) {
   const rec = normalizeProgress(patch);
   cache.progress.push(rec);
@@ -413,17 +476,37 @@ export async function addProgress(patch) {
   return rec;
 }
 
-export async function addProgressMany(list) {
+/**
+ * @param replaces רשומות שהרשימה החדשה באה במקומן (replacedByImport). המחיקה וההוספה הן טרנזקציה אחת:
+ *   או ששתיהן קרו, או שהעסקה נשארה כמו שהייתה — כישלון באמצע לא מוחק שעות.
+ */
+export async function addProgressMany(list, { replaces = [] } = {}) {
   const recs = (list || []).map(normalizeProgress);
   if (!recs.length) return [];
-  cache.progress.push(...recs);
-  await db.putMany('progress', recs);
-  notify('progress');
+  await swapProgress(recs, replaces.map((p) => p.id));
   return recs;
 }
 
+/** מוסיף רשומות ומסיר אחרות יחד: קודם למסד, ורק אחרי שנשמר — לזיכרון */
+async function swapProgress(recs, removeIds) {
+  await db.replaceStores({}, { progress: { put: recs, remove: removeIds } });
+  const gone = new Set(removeIds);
+  cache.progress = [...cache.progress.filter((p) => !gone.has(p.id)), ...recs];
+  notify('progress');
+}
+
 export async function updateProgress(patch) {
-  const rec = normalizeProgress({ ...(cache.progress.find((p) => p.id === patch.id) || {}), ...patch });
+  const prev = cache.progress.find((p) => p.id === patch.id) || {};
+  // תיקון שעות חל גם על הסך שלפני החלוקה ועל הסך שהוקלד — אחרת המספר הישן חוזר משם
+  const diff = patch.hours === undefined || prev.hours === undefined ? 0 : num(patch.hours) - prev.hours;
+  const rec = normalizeProgress({
+    ...prev,
+    ...(diff ? {
+      sourceHours: round2(num(prev.sourceHours) + diff),
+      typedTotal: prev.typedTotal === null ? null : round2(num(prev.typedTotal) + diff),
+    } : {}),
+    ...patch,
+  });
   const i = cache.progress.findIndex((p) => p.id === rec.id);
   if (i >= 0) cache.progress[i] = rec; else cache.progress.push(rec);
   await db.put('progress', rec);
@@ -438,30 +521,33 @@ export async function deleteProgress(id) {
 }
 
 /**
- * מוחק דיווחים **שיובאו** בטווח תאריכים (לשורות מסוימות) — לפני ייבוא מחדש של
- * דוח מתוקן לאותה תקופה. דיווחים ידניים לא נוגעים בהם.
- * @returns {number} כמה נמחקו
+ * מה שדוח מתוקן מחליף: דיווחים **מאותו סוג מקור** (דוח שעות או חשבון), של האנשים שמופיעים בקובץ החדש
+ * ושל התקופה שלו. הזנות ידניות, הסוג האחר ואנשים שאינם בקובץ לא נוגעים בהם.
+ * @param records הרשומות החדשות (rowsToProgress)
  */
-export async function clearImportedProgressRange({ dealId, from, to, lineIds }) {
-  const set = lineIds && lineIds.length ? new Set(lineIds) : null;
-  const doomed = cache.progress.filter((p) => p.dealId === dealId && isImported(p)
-    && p.date >= from && p.date <= to && (!set || set.has(p.lineId)));
-  if (!doomed.length) return 0;
-  const ids = new Set(doomed.map((p) => p.id));
-  cache.progress = cache.progress.filter((p) => !ids.has(p.id));
-  await db.removeMany('progress', [...ids]);
-  notify('progress');
-  return ids.size;
-}
-
-/** מחיקת אצווה שלמה שיובאה (batchId) */
-export async function deleteProgressBatch(batchId) {
-  const ids = cache.progress.filter((p) => p.batchId === batchId).map((p) => p.id);
-  if (!ids.length) return 0;
-  cache.progress = cache.progress.filter((p) => p.batchId !== batchId);
-  await db.removeMany('progress', ids);
-  notify('progress');
-  return ids.length;
+export function replacedByImport(dealId, records) {
+  const list = records || [];
+  if (!list.length) return [];
+  const keyOf = personKeyer();
+  const { source } = list[0];
+  // תקופת חיוב מזהה דיווח כשהיא קיימת; בלעדיה — טווח התאריכים של אותו אדם בקובץ
+  const periods = new Set(list.filter((r) => r.billPeriod).map((r) => `${keyOf(r.person)}|${r.billPeriod}`));
+  const ranges = new Map();
+  for (const r of list) {
+    if (r.billPeriod) continue;
+    const key = keyOf(r.person);
+    const g = ranges.get(key) || { from: r.date, to: r.date };
+    if (r.date < g.from) g.from = r.date;
+    if (r.date > g.to) g.to = r.date;
+    ranges.set(key, g);
+  }
+  return cache.progress.filter((p) => {
+    if (p.dealId !== dealId || p.source !== source || !isImported(p)) return false;
+    const key = keyOf(p.person);
+    if (p.billPeriod && periods.has(`${key}|${p.billPeriod}`)) return true;
+    const g = ranges.get(key);
+    return !!g && p.date >= g.from && p.date <= g.to;
+  });
 }
 
 /* ============================================================
@@ -544,15 +630,16 @@ export async function deleteDataSource(key, dealId) {
 /**
  * הזנת סך מצטבר בגיליון: רושם עדכון ידני בהפרש מול מה שכבר נספר בשורה.
  * כך אפשר להקליד "כמה שעות בוצעו עד היום" בלי לאבד את ההיסטוריה.
+ * `total` (הסך שהוקלד) נשמר, ולכן דוח של חודש קודם שיגיע אחר כך נבלע בו ולא נוסף עליו.
  */
-export async function addManualDelta(lineId, delta, { date, note, first = false } = {}) {
+export async function addManualDelta(lineId, delta, { date, note, first = false, total = null } = {}) {
   const line = findLine(lineId);
   if (!line || !round2(num(delta))) return null;
   return addProgress({
     dealId: line.team.dealId, teamId: line.team.id, lineId,
     // השם מגיע מספריית האנשים; `line.person` נשאר רק לשורות שטרם עברו מיגרציה
     roleId: line.line.roleId, person: personNameOf(line.line.personId) || line.line.person,
-    hours: round2(num(delta)), source: 'manual',
+    hours: round2(num(delta)), source: 'manual', onTop: true, typedTotal: total,
     date: date || todayISO(),
     note: note || (first ? 'הזנה ידנית' : 'עדכון מצטבר'),
   });
@@ -576,41 +663,28 @@ export function findLine(lineId) {
  * שבהן נוצרים צוותים חדשים באותם שמות.
  * מבנה: { [שם מנורמל]: { name, teamName } }
  */
-export function getPeopleMemory() {
-  const raw = getSetting('peopleTeams', {});
-  return raw && typeof raw === 'object' ? raw : {};
-}
-
-/** מיפוי שם-אדם → teamId בעסקה נתונה, לפי הזיכרון השמור */
-export function peopleTeamIdsFor(dealId) {
-  const memory = getPeopleMemory();
-  const byName = new Map(teamsOf(dealId).map((t) => [String(t.name || '').trim().toLowerCase(), t.id]));
-  const out = {};
-  for (const [key, rec] of Object.entries(memory)) {
-    const teamId = byName.get(String(rec?.teamName || '').trim().toLowerCase());
-    if (teamId) out[key] = teamId;
-  }
-  return out;
-}
+export const getPeopleMemory = () => byPersonKey(getSetting('peopleTeams', {}));
 
 /**
  * שומר/מעדכן שיוכים. entries: [{ key, name, teamName, roleName, splits }] —
- * `splits` הוא האלוקציה המלאה ([{teamName, roleName, pct}]) כשהאדם מפוצל בין צוותים;
- * teamName ריק ו-splits ריק מוחקים אותו מהזיכרון.
+ * `splits` הוא האלוקציה המלאה ([{teamName, roleName, pct}]) כשהאדם מפוצל בין צוותים.
+ * אדם שלא שויך בייבוא הזה אינו נמחק מהזיכרון: השיוך הקודם שלו עדיין נכון לעסקאות אחרות.
  */
 export async function rememberPeopleTeams(list) {
-  const memory = { ...getPeopleMemory() };
+  const memory = getPeopleMemory();
+  const keyOf = personKeyer();
   for (const rec of list || []) {
     if (!rec?.key) continue;
+    const key = keyOf(rec.key) || rec.key;
     const splits = (rec.splits || []).filter((s) => s?.teamName && num(s.pct) > 0);
     if (rec.teamName || splits.length) {
-      memory[rec.key] = {
+      memory[key] = {
         name: rec.name || rec.key,
         teamName: rec.teamName || splits[0]?.teamName || '',
-        roleName: rec.roleName || splits[0]?.roleName || memory[rec.key]?.roleName || '',
+        roleName: rec.roleName || splits[0]?.roleName || memory[key]?.roleName || '',
         splits: splits.length > 1 ? splits.map((s) => ({ teamName: s.teamName, roleName: s.roleName || '', pct: round2(num(s.pct)) })) : [],
       };
-    } else delete memory[rec.key];
+    }
   }
   await setSetting('peopleTeams', memory);
   return memory;
@@ -636,24 +710,6 @@ export function peopleAllocFor(dealId) {
     if (resolved.length) out[key] = resolved;
   }
   return out;
-}
-
-/** כל האנשים שהמערכת מכירה: מהזיכרון, משורות התקציב, מעדכוני הביצוע ומהחשבונות */
-export function knownPeople(dealId) {
-  const out = new Map();
-  const add = (name, roleName = '') => {
-    const key = String(name || '').trim();
-    if (!key) return;
-    const cur = out.get(key.toLowerCase()) || { name: key, roleName: '' };
-    if (!cur.roleName && roleName) cur.roleName = roleName;
-    out.set(key.toLowerCase(), cur);
-  };
-  for (const rec of Object.values(getPeopleMemory())) add(rec?.name, rec?.roleName);
-  // השם נקרא מהספרייה (personId); `l.person` נשאר רק בשורות שטרם עברו מיגרציה
-  for (const t of teamsOf(dealId)) for (const l of t.lines) add(personNameOf(l.personId) || l.person, l.roleName);
-  for (const p of progressOf(dealId)) add(p.person);
-  for (const e of entriesOf(dealId)) add(e.person);
-  return [...out.values()].sort((a, b) => a.name.localeCompare(b.name, 'he'));
 }
 
 /**
@@ -730,17 +786,14 @@ export async function addTeamMember(teamId, { person, personId, roleId, rate, es
    אלוקציית שעות בין צוותים (כולל תיקון בדיעבד)
    ============================================================ */
 
-/** האלוקציה שנשמרה לעסקה: { [personKey]: [{teamId, lineId, pct}] } */
-export function allocationsOf(dealId) {
-  const all = getSetting('allocations', {});
-  const rec = all && typeof all === 'object' ? all[dealId] : null;
-  return rec && typeof rec === 'object' ? rec : {};
-}
+/** האלוקציה שנשמרה לעסקה: { [מפתח אדם]: [{teamId, lineId, pct}] } */
+export const allocationsOf = (dealId) => byPersonKey((getSetting('allocations', {}) || {})[dealId]);
 
 /** שמירת האלוקציה של אדם בעסקה (מערך ריק = מחיקה) */
-export async function setAllocation(dealId, key, splits) {
+export async function setAllocation(dealId, personName, splits) {
+  const key = personKeyer()(personName) || personName;
   const all = { ...(getSetting('allocations', {}) || {}) };
-  const forDeal = { ...(all[dealId] || {}) };
+  const forDeal = allocationsOf(dealId);
   const clean = normalizeSplits(splits);
   if (clean.length) forDeal[key] = clean; else delete forDeal[key];
   all[dealId] = forDeal;
@@ -749,14 +802,15 @@ export async function setAllocation(dealId, key, splits) {
 }
 
 /**
- * האלוקציה בפועל של כל אדם שדיווח שעות בעסקה — נגזרת מהדיווחים עצמם
- * (ולא מההגדרה), כי היא מה שנספר בתקציב.
+ * האלוקציה בפועל של כל אדם שדיווח שעות בעסקה — נגזרת מהדיווחים ש**נספרים** בתקציב
+ * (ולא מההגדרה): דיווח שהוחלף בדוח או בחשבון ודאי יותר אינו נכלל, וכל כתיב של אותו אדם מצטרף אליו.
  * @returns {Array<{key, name, hours, unassignedHours, groups, splits:[{teamId,lineId,hours,pct}], periods, batches}>}
  */
-export function allocationBreakdown(dealId) {
+export function allocationBreakdown(dealId, snap = snapshotOf(dealId)) {
   const byPerson = new Map();
-  for (const p of progressOf(dealId)) {
-    const key = personKey(p.person) || '';
+  const keyOf = personKeyer();
+  for (const p of snap?.execution || []) {
+    const key = p.superseded || p.entryId ? '' : keyOf(p.person);
     if (!key) continue;
     const cur = byPerson.get(key) || {
       key, name: String(p.person || '').trim(), hours: 0, unassignedHours: 0,
@@ -812,7 +866,8 @@ export async function reallocatePerson({ dealId, key, splits, scope = 'all' }) {
   if (!targets.length) return { groups: 0, removed: 0, added: 0, hours: 0 };
   const total = splitsTotal(targets);
 
-  const mine = progressOf(dealId).filter((p) => personKey(p.person) === key && inAllocScope(p, scope));
+  const keyOf = personKeyer();
+  const mine = progressOf(dealId).filter((p) => keyOf(p.person) === key && inAllocScope(p, scope));
   if (!mine.length) return { groups: 0, removed: 0, added: 0, hours: 0 };
 
   // קיבוץ לפי הדיווח המקורי: רשומות שנוצרו מאותה שורה בדוח חולקו כבר ביניהן
@@ -826,11 +881,13 @@ export async function reallocatePerson({ dealId, key, splits, scope = 'all' }) {
   const doomed = [];
   const fresh = [];
   let movedHours = 0;
-  for (const [, recs] of groups) {
+  for (const recs of groups.values()) {
     const rep = recs[0];
-    const base = recs.length === 1 && num(rep.sourceHours) ? num(rep.sourceHours)
-      : round2(recs.reduce((s, r) => s + num(r.hours), 0));
+    // הבסיס הוא תמיד מה שרשום עכשיו: אם השעות תוקנו ביד, התיקון הוא מה שמחולק
+    const base = round2(recs.reduce((s, r) => s + num(r.hours), 0));
     if (!base) continue;
+    // כבר יושב כולו ביעד היחיד — אין מה לחלק
+    if (targets.length === 1 && recs.every((r) => r.lineId === targets[0].lineId)) continue;
     const gid = uid('alc');
     const parts = allocateHours(base, targets.map((t) => t.pct));
     movedHours = round2(movedHours + base);
@@ -845,23 +902,24 @@ export async function reallocatePerson({ dealId, key, splits, scope = 'all' }) {
         periodFrom: rep.periodFrom, periodTo: rep.periodTo,
         hours: parts[i], source: rep.source, fileName: rep.fileName,
         fileId: rep.fileId, batchId: rep.batchId,
+        // מועד הרישום ואופן ההזנה קובעים מה מחליף מה — חלוקה מחדש אינה דיווח חדש
+        createdAt: rep.createdAt, onTop: rep.onTop, cumulative: rep.cumulative,
         allocGroupId: gid, allocPct: round2((num(t.pct) / total) * 100), sourceHours: base,
         note: targets.length > 1
           ? `אלוקציה ${round2((num(t.pct) / total) * 100)}% מתוך ${base} שעות`
-          : (rep.note && !rep.note.startsWith('אלוקציה') ? rep.note : ''),
+          // סך שהוקלד בשורה אחת אינו סך של השורה החדשה, ולכן גם ההערה האוטומטית שלו אינה עוברת
+          : (rep.note && !rep.note.startsWith('אלוקציה') && rep.typedTotal === null ? rep.note : ''),
       }));
     });
   }
-  if (!fresh.length) return { groups: 0, removed: 0, added: 0, hours: 0 };
+  if (!fresh.length) {
+    await setAllocation(dealId, key, targets);   // לפעם הבאה, גם כשאין מה להזיז עכשיו
+    return { groups: 0, removed: 0, added: 0, hours: 0 };
+  }
 
-  const ids = new Set(doomed);
-  cache.progress = cache.progress.filter((p) => !ids.has(p.id));
-  cache.progress.push(...fresh);
-  await db.removeMany('progress', [...ids]);
-  await db.putMany('progress', fresh);
+  await swapProgress(fresh, doomed);
   await setAllocation(dealId, key, targets);
-  notify('progress');
-  return { groups: groups.size, removed: ids.size, added: fresh.length, hours: round2(movedHours) };
+  return { groups: new Set(fresh.map((r) => r.allocGroupId)).size, removed: doomed.length, added: fresh.length, hours: round2(movedHours) };
 }
 
 /* ============================================================
@@ -888,6 +946,25 @@ export async function saveRateCard(patch) {
   await db.put('rateCards', card);
   notify('rateCard');
   return card;
+}
+
+/** שורות תקציב שיאבדו את התעריף שלהן אם הדרגה תימחק. שורה שהתעריף שלה נדרס ידנית אינה מושפעת */
+export function roleUsage(cardId, roleId) {
+  const card = cache.rateCards.find((c) => c.id === cardId);
+  const without = { roles: (card?.roles || []).filter((r) => r.id !== roleId) };
+  const [byId, byName, leftById, leftByName] = [roleMap(card), roleNameMap(card), roleMap(without), roleNameMap(without)];
+  let lines = 0;
+  const deals = new Set();
+  for (const deal of cache.deals) {
+    if (rateCardFor(deal)?.id !== cardId) continue;
+    for (const line of teamsOf(deal.id).flatMap((t) => t.lines)) {
+      if (line.rateOverride !== null || resolveLineRole(line, byId, byName)?.id !== roleId) continue;
+      if (resolveLineRole(line, leftById, leftByName)) continue;
+      lines += 1;
+      deals.add(deal.id);
+    }
+  }
+  return { lines, deals: deals.size };
 }
 
 export async function deleteRateCard(id) {
@@ -1031,17 +1108,20 @@ export async function createDeal(patch, teamNames = DEFAULT_TEAM_NAMES) {
   return deal;
 }
 
-/** שכפול עסקה: מבנה הצוותים והשעות המתוכננות, ללא רישומי ביצוע */
-export async function duplicateDeal(dealId, newName) {
+/**
+ * עותק של עסקה — עסקה חדשה לכל דבר: פעילה, מתחילה היום, בלי תאריך יעד, קוד תיק, תיקיית קבצים או ביצוע.
+ * @param lineOf שורת תקציב בעותק, מתוך שורת המקור
+ */
+async function cloneDeal(dealId, name, lineOf) {
   const src = getDeal(dealId);
   if (!src) throw new Error('עסקה לא נמצאה');
   const deal = await saveDeal({
-    ...src, id: undefined, name: newName || `${src.name} — עותק`,
+    ...src, id: undefined, name,
+    code: '', folderName: '', status: 'active', startDate: todayISO(), targetDate: '',
     baseline: null, progressPct: 0, createdAt: new Date().toISOString(),
   });
   const clones = teamsOf(dealId).map((t, i) => normalizeTeam({
-    ...t, id: undefined, dealId: deal.id, order: i,
-    lines: t.lines.map((l) => ({ ...l, id: undefined })),
+    ...t, id: undefined, dealId: deal.id, order: i, lines: t.lines.map((l) => ({ ...lineOf(l), id: undefined })),
   }, i));
   cache.teams.push(...clones);
   await db.putMany('teams', clones);
@@ -1049,33 +1129,20 @@ export async function duplicateDeal(dealId, newName) {
   return deal;
 }
 
+/** שכפול עסקה: מבנה הצוותים והשעות המתוכננות */
+export const duplicateDeal = (dealId, newName) => cloneDeal(dealId, newName || `${getDeal(dealId)?.name} — עותק`, (l) => l);
+
 /**
  * עסקה חדשה שבה **השעות המוערכות הן השעות שבוצעו בפועל** — סגירת המעגל של התחקיר:
  * ההערכה הבאה מתחילה מהמציאות ולא מהניחוש הקודם. דיווחי הביצוע אינם מועתקים.
  */
 export async function duplicateDealFromActual(dealId, newName) {
-  const src = getDeal(dealId);
-  if (!src) throw new Error('עסקה לא נמצאה');
-  const snap = snapshotOf(dealId);
   const actualByLine = new Map();
-  for (const t of snap.teams) for (const l of t.lines) actualByLine.set(l.id, l.actualHours);
-
-  const deal = await saveDeal({
-    ...src, id: undefined, name: newName || `${src.name} — לפי ביצוע`,
-    baseline: null, progressPct: 0, createdAt: new Date().toISOString(),
-  });
-  const clones = teamsOf(dealId).map((t, i) => normalizeTeam({
-    ...t, id: undefined, dealId: deal.id, order: i,
-    lines: t.lines.map((l) => ({
-      ...l, id: undefined,
-      estHours: round2(actualByLine.get(l.id) ?? num(l.estHours)),
-      hoursOverride: null, manualHours: null, manualUpdatedAt: '',
-    })),
-  }, i));
-  cache.teams.push(...clones);
-  await db.putMany('teams', clones);
-  notify('deal');
-  return deal;
+  for (const t of snapshotOf(dealId)?.teams || []) for (const l of t.lines) actualByLine.set(l.id, l.actualHours);
+  return cloneDeal(dealId, newName || `${getDeal(dealId)?.name} — לפי ביצוע`, (l) => ({
+    ...l, estHours: round2(actualByLine.get(l.id) ?? num(l.estHours)),
+    hoursOverride: null, manualHours: null, manualUpdatedAt: '',
+  }));
 }
 
 export async function deleteDeal(dealId) {
@@ -1237,27 +1304,6 @@ export async function syncTeamRoles(dealId) {
 
 export function getEntry(id) { return cache.entries.find((e) => e.id === id) || null; }
 
-export async function saveEntry(patch) {
-  const existing = patch.id ? getEntry(patch.id) : null;
-  const entry = normalizeEntry({ ...(existing || {}), ...patch });
-  const i = cache.entries.findIndex((e) => e.id === entry.id);
-  if (i >= 0) cache.entries[i] = entry; else cache.entries.push(entry);
-  await db.put('entries', entry);
-  notify('entry');
-  return entry;
-}
-
-export async function saveEntries(list) {
-  const entries = (list || []).map((e) => normalizeEntry(e));
-  for (const entry of entries) {
-    const i = cache.entries.findIndex((e) => e.id === entry.id);
-    if (i >= 0) cache.entries[i] = entry; else cache.entries.push(entry);
-  }
-  await db.putMany('entries', entries);
-  notify('entry');
-  return entries;
-}
-
 export async function deleteEntry(id) {
   const e = getEntry(id);
   cache.entries = cache.entries.filter((x) => x.id !== id);
@@ -1276,32 +1322,40 @@ export async function deleteEntries(ids) {
   notify('entry');
 }
 
-/* ---------- קבצים מצורפים ---------- */
-
-export async function saveFile(file) {
-  const rec = { id: uid('file'), name: file.name, type: file.type, size: file.size, blob: file, createdAt: new Date().toISOString() };
-  await db.put('files', rec);
-  return rec;
-}
-
-export async function getFile(id) { return db.get('files', id); }
-
 /* ============================================================
    גיבוי / שחזור (JSON מקומי)
    ============================================================ */
 
+/** נקרא מהמסד ולא מהזיכרון: כך קובץ הנתונים כולל גם מה שנשמר ברגע זה בחלון אחר */
 export async function collectBackup() {
+  const raw = await db.readStores([...DATA_STORES, 'files']);
   return {
     app: 'lexbudget',
     version: 1,
     exportedAt: new Date().toISOString(),
-    deals: cache.deals,
-    teams: cache.teams,
-    entries: cache.entries,
-    progress: cache.progress,
-    rateCards: cache.rateCards,
-    people: cache.people,
-    settings: Object.entries(cache.settings).map(([key, value]) => ({ key, value })),
+    deals: raw.deals.map(normalizeDeal),
+    teams: raw.teams.map(normalizeTeam),
+    entries: raw.entries.map(normalizeEntry),
+    progress: raw.progress.map(normalizeProgress),
+    rateCards: raw.rateCards.map(normalizeRateCard),
+    people: raw.people.map(normalizePerson),
+    settings: raw.settings,
+    // רשימת הקבצים בלי התוכן: קובץ שיושב בתיקיית העבודה נפתח כך גם במחשב אחר
+    files: raw.files.map(({ blob, ...meta }) => meta),
+  };
+}
+
+/**
+ * רשימת הקבצים שבגיבוי, בתוספת מה שכבר ידוע במכשיר. רשומה מקומית נמחקת רק כשאין בה תוכן ואף דיווח בגיבוי
+ * לא מפנה אליה: מחשב אחר שעוד לא הכיר את הקובץ (הועלה מכאן, לפני שהרשימה נכנסה לגיבוי) לא מוחק את הקישור אליו.
+ */
+function mergeFiles(d, local) {
+  const here = new Map(local.map((f) => [f.id, f]));
+  const listed = d.files.filter((f) => f?.id);
+  const keep = new Set([...listed.map((f) => f.id), ...[...(d.progress || []), ...d.entries].map((r) => r?.fileId)]);
+  return {
+    put: listed.filter((f) => !here.get(f.id)?.blob),
+    remove: local.filter((f) => !f.blob && !keep.has(f.id)).map((f) => f.id),
   };
 }
 
@@ -1311,16 +1365,20 @@ export function isValidBackup(d) {
 
 export async function applyBackup(d) {
   if (!isValidBackup(d)) throw new Error('קובץ גיבוי לא תקין');
+  const replace = {
+    deals: d.deals.map(normalizeDeal),
+    teams: d.teams.map(normalizeTeam),
+    entries: d.entries.map(normalizeEntry),
+    progress: (d.progress || []).map(normalizeProgress),
+    // גיבוי ישן שאין בו ספרייה: loadAll יבנה אותה מהשמות שבשורות (migratePeopleDirectory)
+    people: (d.people || []).map(normalizePerson),
+  };
+  if (Array.isArray(d.rateCards) && d.rateCards.length) replace.rateCards = d.rateCards.map(normalizeRateCard);
+  if (Array.isArray(d.settings)) replace.settings = d.settings.filter((s) => s?.key);
+  const merge = Array.isArray(d.files) ? { files: mergeFiles(d, await db.getAll('files')) } : {};
   suppressMutations(true);
   try {
-    await db.replaceAll('deals', (d.deals || []).map(normalizeDeal));
-    await db.replaceAll('teams', (d.teams || []).map(normalizeTeam));
-    await db.replaceAll('entries', (d.entries || []).map(normalizeEntry));
-    await db.replaceAll('progress', (d.progress || []).map(normalizeProgress));
-    if (Array.isArray(d.rateCards) && d.rateCards.length) await db.replaceAll('rateCards', d.rateCards.map(normalizeRateCard));
-    // גיבוי ישן שאין בו ספרייה: loadAll יבנה אותה מהשמות שבשורות (migratePeopleDirectory)
-    await db.replaceAll('people', (d.people || []).map(normalizePerson));
-    if (Array.isArray(d.settings)) await db.replaceAll('settings', d.settings);
+    await db.replaceStores(replace, merge);
     await loadAll();
   } finally {
     suppressMutations(false);

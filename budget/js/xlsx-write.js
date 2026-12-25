@@ -181,7 +181,8 @@ const dateSerial = (v) => {
 };
 
 function cellXml(ref, value, style, fmt) {
-  if (value === null || value === undefined || value === '') return `<c r="${ref}" s="${style}"/>`;
+  // יחס שאין לו ערך (ניצול של עסקה בלי תקציב) — תא ריק, לא "Infinity"
+  if (value === null || value === undefined || value === '' || (typeof value === 'number' && !Number.isFinite(value))) return `<c r="${ref}" s="${style}"/>`;
   if (fmt === 'date') {
     const serial = dateSerial(value);
     if (serial !== null) return `<c r="${ref}" s="${style}"><v>${serial}</v></c>`;

@@ -10,6 +10,7 @@
 // `localPrefs` הוא **מקומי למכשיר** ואינו נכלל בגיבוי ה-JSON.
 
 import * as db from './db.js';
+import * as store from './store.js';
 import { uid } from './model.js';
 
 // חיבור תיקייה **אחד**: תיקיית העבודה (work-folder.js) היא גם תיקיית המסמכים.
@@ -77,34 +78,36 @@ async function ensurePermission(handle) {
 /* ---------- תת-תיקייה לעסקה ---------- */
 
 /** שם תיקייה חוקי מתוך שם העסקה: "M&A-2026-01 — רכישת אלפא" */
-export function dealFolderName(deal) {
+function folderNameFrom(deal) {
   const raw = [deal?.code, deal?.name].filter(Boolean).join(' — ') || 'עסקה ללא שם';
   return raw
     .replace(/[\\/:*?"<>|]/g, '-')   // תווים אסורים בשמות קבצים
     .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 100);
-}
-
-/** מחזיר (ויוצר במידת הצורך) את תת-התיקייה של העסקה */
-async function dealDirectory(root, deal) {
-  return root.getDirectoryHandle(dealFolderName(deal), { create: true });
+    .slice(0, 100)
+    .replace(/[. ]+$/, '')            // נקודה או רווח בסוף אסורים ב-Windows
+    .trim();
 }
 
 /**
- * יוצר עכשיו את תת-התיקייה של העסקה (בלי לחכות לקובץ ראשון).
- * @returns {{ok:boolean, name?:string, error?:string}}
+ * תת-התיקייה של העסקה. נקבעת פעם אחת ונשמרת על העסקה (`folderName`), ולכן שינוי שם או קוד תיק
+ * לא פותח תיקייה שנייה. עסקה שקבציה נשמרו לפני כן — התיקייה של הקובץ האחרון שלה.
  */
-export async function ensureDealFolder(deal) {
-  const root = await storedHandle();
-  if (!root) return { ok: false, error: 'לא מחוברת תיקיית עבודה' };
-  if (!(await ensurePermission(root))) return { ok: false, error: 'אין הרשאת כתיבה לתיקיית העבודה' };
-  try {
-    await dealDirectory(root, deal);
-    return { ok: true, name: dealFolderName(deal) };
-  } catch (err) {
-    return { ok: false, error: err?.message || 'יצירת תת-התיקייה נכשלה' };
-  }
+export const dealFolderName = async (deal) => (await savedFolderOf(deal)) || folderNameFrom(deal);
+
+/** תת-התיקייה שכבר נוצרה לעסקה, או '' כשעוד לא נשמר לה קובץ בתיקייה */
+export async function savedFolderOf(deal) {
+  if (deal?.folderName) return deal.folderName;
+  const saved = (await db.getAll('files')).filter((f) => f.dealId && f.dealId === deal?.id && f.subdir)
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0];
+  return saved?.subdir || '';
+}
+
+/** מחזיר (ויוצר במידת הצורך) את תת-התיקייה של העסקה, ורושם את שמה על העסקה */
+async function dealDirectory(root, deal) {
+  const name = await dealFolderName(deal);
+  const dir = await root.getDirectoryHandle(name, { create: true });
+  if (deal?.id && !deal.folderName && store.getDeal(deal.id)) await store.saveDeal({ id: deal.id, folderName: name });
+  return { dir, name };
 }
 
 /** בדיקת כתיבה אמיתית: יוצר קובץ זמני בתת-התיקייה של העסקה ומוחק אותו */
@@ -113,14 +116,14 @@ export async function testWrite(deal) {
   if (!root) return { ok: false, error: 'לא מחוברת תיקיית עבודה' };
   if (!(await ensurePermission(root))) return { ok: false, error: 'לא ניתן אישור גישה לתיקיית העבודה' };
   try {
-    const dir = await dealDirectory(root, deal);
+    const { dir, name: folder } = await dealDirectory(root, deal);
     const name = `.lexbudget-test-${Date.now()}.txt`;
     const fh = await dir.getFileHandle(name, { create: true });
     const w = await fh.createWritable();
     await w.write('LexBudget write test');
     await w.close();
     await dir.removeEntry(name).catch(() => {});
-    return { ok: true, name: `${root.name}/${dealFolderName(deal)}` };
+    return { ok: true, name: `${root.name}/${folder}` };
   } catch (err) {
     return { ok: false, error: err?.message || 'הכתיבה נכשלה' };
   }
@@ -158,13 +161,13 @@ export async function saveDocument(file, deal, { kind = 'doc', id = '', ask = tr
   const allowed = root && (ask ? await ensurePermission(root) : await hasPermission(root));
   if (allowed) {
     try {
-      const dir = await dealDirectory(root, deal);
+      const { dir, name: subdir } = await dealDirectory(root, deal);
       const name = await freeName(dir, file.name);
       const fh = await dir.getFileHandle(name, { create: true });
       const w = await fh.createWritable();
       await w.write(file);
       await w.close();
-      const rec = { ...base, name, storage: 'folder', dir: root.name, subdir: dealFolderName(deal) };
+      const rec = { ...base, name, storage: 'folder', dir: root.name, subdir };
       await db.put('files', rec);
       return rec;
     } catch (err) {
@@ -181,8 +184,6 @@ export async function saveDocument(file, deal, { kind = 'doc', id = '', ask = tr
 }
 
 /* ---------- קריאה / פתיחה ---------- */
-
-export const getMeta = (id) => db.get('files', id);
 
 /** מחזיר Blob של הקובץ. זורק Error עם הודעה בעברית אם אינו זמין. */
 export async function readDocument(id) {
@@ -239,10 +240,10 @@ export const BACKUP_DIR = 'גיבויים';
 const BACKUP_RE = /^lexbudget-\d{4}-\d{2}-\d{2}\.json$/;
 const BACKUP_KEEP = 30;
 
-// הרשומה נקראת מה-DB פעם אחת ונשמרת בזיכרון — הסנכרון ניגש אליה בכל כמה שניות
+// הרשומה נשמרת בזיכרון; `fresh` קורא אותה מחדש — חלון אחר יכול היה לכתוב לקובץ או להחליף תיקייה
 let workRec;
-export async function workFolderRec() {
-  if (workRec === undefined) workRec = (await db.get('localPrefs', WORK_KEY)) || null;
+export async function workFolderRec({ fresh = false } = {}) {
+  if (fresh || workRec === undefined) workRec = (await db.get('localPrefs', WORK_KEY)) || null;
   return workRec;
 }
 

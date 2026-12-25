@@ -2,6 +2,8 @@
 // ZIP מפוענח ידנית + DecompressionStream('deflate-raw') (נתמך בכל דפדפן מודרני).
 // מחזיר גיליונות כמערך דו-ממדי של ערכים (מחרוזות/מספרים/תאריכי ISO).
 
+import { castCell } from './model.js';
+
 const SIG_EOCD = 0x06054b50;
 const SIG_EOCD64_LOC = 0x07064b50;
 const SIG_CEN = 0x02014b50;
@@ -87,7 +89,9 @@ function parseXml(bytes) {
 
 /* ---------- תאריכים ---------- */
 
-const BUILTIN_DATE_FMTS = new Set([14, 15, 16, 17, 18, 19, 20, 21, 22, 27, 30, 36, 45, 46, 47, 50, 57]);
+// תבניות מובנות: תאריך, ובנפרד שעה/משך (h:mm, [h]:mm:ss) — אלה שעות עבודה ולא תאריך
+const BUILTIN_DATE_FMTS = new Set([14, 15, 16, 17, 22, 27, 30, 36, 50, 57]);
+const BUILTIN_TIME_FMTS = new Set([18, 19, 20, 21, 45, 46, 47]);
 
 function serialToISO(serial) {
   if (!Number.isFinite(serial) || serial <= 0) return null;
@@ -97,15 +101,28 @@ function serialToISO(serial) {
   return d.toISOString().slice(0, 10);
 }
 
-/** בונה מפה: styleIndex → האם התא מעוצב כתאריך */
+/** באקסל שעה היא חלק מיממה: 0.0625 = שעה וחצי. מוחזר כמספר שעות עשרוני */
+const dayFractionToHours = (n) => Math.round(n * 24 * 10000) / 10000;
+
+/** סוג התבנית: 'date' / 'time' / '' (מספר רגיל) */
+export function formatKind(code) {
+  // המקטע הראשון (ערך חיובי), בלי טקסט קבוע: "…", תו אחרי \, וריפוד אחרי _ או *
+  const s = String(code || '').split(';')[0].replace(/"[^"]*"/g, '').replace(/\\./g, '').replace(/[_*]./g, '');
+  if (/\[(h+|m+|s+)\]/i.test(s)) return 'time';      // משך מצטבר: [h]:mm
+  const bare = s.replace(/\[[^\]]*\]/g, '').replace(/am\/pm|a\/p/gi, '');
+  if (/^\s*general\s*$/i.test(bare)) return '';
+  if (/[dy]/i.test(bare)) return 'date';
+  if (/[hs]/i.test(bare)) return 'time';
+  return /m/i.test(bare) ? 'date' : '';               // mmm — שם חודש
+}
+
+/** בונה מפה: styleIndex → 'date' / 'time' (רק לתאים שמעוצבים כך) */
 function buildDateStyleMap(stylesDoc) {
-  const dateStyles = new Set();
+  const dateStyles = new Map();
   if (!stylesDoc) return dateStyles;
-  const customDate = new Set();
+  const custom = new Map();
   for (const nf of stylesDoc.getElementsByTagName('numFmt')) {
-    const code = nf.getAttribute('formatCode') || '';
-    const stripped = code.replace(/\[[^\]]*\]/g, '').replace(/"[^"]*"/g, '');
-    if (/[dmy]/i.test(stripped) && !/^[^dmy]*$/i.test(stripped)) customDate.add(nf.getAttribute('numFmtId'));
+    custom.set(nf.getAttribute('numFmtId'), formatKind(nf.getAttribute('formatCode')));
   }
   const xfs = stylesDoc.getElementsByTagName('cellXfs')[0];
   if (!xfs) return dateStyles;
@@ -113,7 +130,9 @@ function buildDateStyleMap(stylesDoc) {
   for (let i = 0; i < list.length; i++) {
     const id = list[i].getAttribute('numFmtId');
     if (id === null) continue;
-    if (customDate.has(id) || BUILTIN_DATE_FMTS.has(Number(id))) dateStyles.add(i);
+    const kind = custom.has(id) ? custom.get(id)
+      : BUILTIN_DATE_FMTS.has(Number(id)) ? 'date' : BUILTIN_TIME_FMTS.has(Number(id)) ? 'time' : '';
+    if (kind) dateStyles.set(i, kind);
   }
   return dateStyles;
 }
@@ -158,7 +177,11 @@ function sheetToRows(doc, shared, dateStyles) {
         else {
           const n = Number(raw);
           const styleIdx = Number(c.getAttribute('s') || -1);
-          value = dateStyles.has(styleIdx) ? (serialToISO(n) ?? n) : (Number.isFinite(n) ? n : raw);
+          const kind = dateStyles.get(styleIdx);
+          if (!Number.isFinite(n)) value = raw;
+          // ערך קטן מיממה בתא שעוצב כתאריך הוא שעה בלבד
+          else if (kind === 'time' || (kind === 'date' && n > 0 && n < 1)) value = dayFractionToHours(n);
+          else value = kind === 'date' ? (serialToISO(n) ?? n) : n;
         }
       }
       cells[idx] = value;
@@ -255,12 +278,7 @@ export function parseCSV(text) {
     else field += ch;
   }
   if (field !== '' || row.length) { row.push(field); rows.push(row); }
-  return rows.map((r) => r.map((c) => {
-    const s = String(c).trim();
-    if (s === '') return null;
-    const n = Number(s.replace(/[,\s₪]/g, ''));
-    return Number.isFinite(n) && /\d/.test(s) && !/[a-zא-ת]/i.test(s) ? n : s;
-  }));
+  return rows.map((r) => r.map(castCell));
 }
 
 function guessDelimiter(text) {

@@ -2,7 +2,7 @@
 // במסך רחב העסקאות מוצגות ברשימת התיק שליד העסקה ולא בסרגל — אחרת אותה רשימה הייתה מופיעה
 // פעמיים זו לצד זו. במסך צר (ובמובייל, במגירה) הסרגל ממשיך להציג אותן.
 
-import { computePortfolio, isOpenDeal, DEAL_STATUSES, progressByPeriod, round2 } from './model.js';
+import { computePortfolio, isOpenDeal, DEAL_STATUSES, progressByPeriod, round2, statusOf } from './model.js';
 import { ring, sparkline } from './charts.js';
 import {
   el, icon, ICONS, measure, fmtU, pctText, toneOf, meterCell, unitSwitch, seg, button, iconButton, emptyState,
@@ -13,7 +13,7 @@ import {
    מיון עסקאות — טבלת התיק ורשימת התיק חולקות את אותו מצב
    ============================================================ */
 
-/** התראות שמוצגות בתיק — רק חריגה וסיכון (התראות "לתשומת לב" נשארות בעסקה עצמה) */
+/** התראות שמוצגות בתיק — רק חריגה וסיכון. הערות המעקב נשארות בעסקה עצמה, ונספרות שם בנפרד */
 const urgent = (snap, unit) => (snap.alerts[unit] || []).filter((a) => a.level === 'over' || a.level === 'risk');
 const eacOf = (s, unit) => (unit === 'money' ? s.eac : s.eacHours);
 // ניצול "אינסופי" (ביצוע בלי תקציב) נחשב גבוה מכל אחוז — בלי NaN במיון
@@ -226,13 +226,16 @@ export function renderOverview(root, { snapshots, scope = 'open', unit = 'hours'
   const p = computePortfolio(list);
   const counts = p.byUnit[unit];
   const pm = unit === 'money'
-    ? { budget: p.budgetCost, actual: p.actualCost, remaining: p.remainingCost, util: p.costUtil }
-    : { budget: p.budgetHours, actual: p.actualHours, remaining: p.remainingHours, util: p.util };
-  const pStatus = pm.util > 1 ? 'over' : pm.util >= 0.9 ? 'risk' : 'ok';
+    ? { budget: p.budgetCost, actual: p.actualCost, loose: p.looseCost, remaining: p.remainingCost, util: p.costUtil }
+    : { budget: p.budgetHours, actual: p.actualHours, loose: p.looseHours, remaining: p.remainingHours, util: p.util };
+  const measured = pm.budget > 0;   // יש בתיק לפחות עסקה אחת עם תקציב
+  const pStatus = measured ? statusOf(pm.util) : 'none';
+  const noBudget = list.filter((s) => measure(s, unit).status === 'none').length;
 
   const subParts = [`${list.length} עסקאות${scope === 'all' ? '' : ' פתוחות'}`];
   if (counts.over) subParts.push(`${counts.over} בחריגה`);
   if (counts.risk) subParts.push(`${counts.risk} בסיכון`);
+  if (noBudget) subParts.push(`${noBudget} בלי תקציב`);
   if (hidden) subParts.push(`${hidden} סגורות מוסתרות`);
 
   page.append(el('header', { class: 'phead' }, [
@@ -256,24 +259,32 @@ export function renderOverview(root, { snapshots, scope = 'open', unit = 'hours'
   }
 
   // ---- אריחי התיק: ניצול (מודגש, עם הטבעת) · נותרו + קצב חודשי · דורשות תשומת לב · שכ"ט ----
-  const series = portfolioSeries(list, unit);
+  const series = portfolioSeries(measured ? list.filter((s) => measure(s, unit).budget > 0) : list, unit);
   const tipOf = trendTip(unit, null, pm.budget);
+  // האריח, כרטיס ההתראות והתג שבטבלה נשענים על אותה רשימה — urgent()
+  const alerts = list.flatMap((s) => urgent(s, unit).map((a) => ({ ...a, deal: s.deal })))
+    .sort((a, b) => (a.level === b.level ? 0 : a.level === 'over' ? -1 : 1));
+  const flagged = new Set(alerts.map((a) => a.deal.id)).size;
   const tiles = [
     tile({
       cls: `tile--lead tile--${pStatus}`, label: unit === 'money' ? 'ניצול תקציבי התיק' : 'ניצול שעות התיק',
       value: el('div', { class: 'tile__lead' }, [
-        el('div', { class: 'tile__ring', html: ring(pm.util, pStatus, { size: 84, stroke: 8, label: `ניצול ${pctText(pm.util)}` }) }, [
-          el('span', { class: `tile__pct num ${toneOf(pStatus)}`.trim(), text: pctText(pm.util) }),
+        el('div', { class: 'tile__ring', html: ring(measured ? pm.util : NaN, pStatus, { size: 84, stroke: 8, label: measured ? `ניצול ${pctText(pm.util)}` : 'אין תקציב' }) }, [
+          el('span', { class: `tile__pct num ${toneOf(pStatus)}`.trim(), text: measured ? pctText(pm.util) : '—' }),
         ]),
         el('div', { class: 'tile__leadtext' }, [
-          el('span', { class: 'tile__value tile__value--lg' }, valueNodes(pm.actual, unit)),
-          el('span', { class: 'tile__sub' }, ['מתוך ', ...valueNodes(pm.budget, unit)]),
+          el('span', { class: 'tile__value tile__value--lg' }, valueNodes(measured ? round2(pm.actual - pm.loose) : pm.actual, unit)),
+          el('span', { class: 'tile__sub' }, measured ? ['מתוך ', ...valueNodes(pm.budget, unit)] : ['לא הוגדר תקציב']),
+          measured && pm.loose > 0
+            ? el('span', { class: 'tile__note' }, ['ועוד ', ...valueNodes(pm.loose, unit), noBudget === 1 ? ' בעסקה בלי תקציב' : ' בעסקאות בלי תקציב']) : null,
         ]),
       ]),
     }),
     tile({
-      label: pm.remaining < 0 ? 'חריגה' : 'נותרו',
-      value: el('span', { class: 'tile__value' }, valueNodes(Math.abs(pm.remaining), unit, { cls: pm.remaining < 0 ? 'is-over' : '' })),
+      label: measured && pm.remaining < 0 ? 'חריגה' : 'נותרו',
+      value: measured
+        ? el('span', { class: 'tile__value' }, valueNodes(Math.abs(pm.remaining), unit, { cls: pm.remaining < 0 ? 'is-over' : '' }))
+        : el('span', { class: 'tile__value tile__value--none', text: '—' }),
       sub: 'בכל העסקאות שבתצוגה',
       extra: series.length > 1 ? el('span', { class: 'tile__spark', html: sparkline(series.map((x) => x.value), {
         width: 200, height: 34, budget: pm.budget, cls: `spark--${pStatus}`, tips: series.map((x) => tipOf(x.key, x.value)),
@@ -281,15 +292,18 @@ export function renderOverview(root, { snapshots, scope = 'open', unit = 'hours'
     }),
     tile({
       label: 'דורשות תשומת לב',
-      value: el('span', { class: `tile__value num ${counts.over ? 'is-over' : counts.risk ? 'is-risk' : ''}`.trim(), text: String(counts.over + counts.risk) }),
-      sub: counts.over + counts.risk ? `${counts.over} בחריגה · ${counts.risk} בסיכון` : 'כל העסקאות בתוואי',
+      value: el('span', { class: `tile__value num ${toneOf(alerts[0]?.level)}`.trim(), text: String(flagged) }),
+      sub: flagged ? (alerts.length === 1 ? 'התראה אחת' : `${alerts.length} התראות`) : 'כל העסקאות בתוואי',
     }),
   ];
   if (unit === 'money' && p.agreedFee > 0) {
+    const left = round2(p.agreedFee - p.feeCost);
     tiles.push(tile({
       label: 'שכ"ט מוסכם',
+      tip: 'רק עסקאות שיש להן סכום מוסכם (תקרה, שכ"ט קבוע או ריטיינר), מול הביצוע של אותן עסקאות.',
       value: el('span', { class: 'tile__value num', text: fmtU(p.agreedFee, 'money') }),
-      sub: ['מול הביצוע: ', el('span', { class: `num ${p.agreedFee - p.actualCost < 0 ? 'is-over' : ''}`.trim(), text: fmtU(p.agreedFee - p.actualCost, 'money') })],
+      sub: ['מול הביצוע: ', el('span', { class: `num ${left < 0 ? 'is-over' : ''}`.trim(), text: fmtU(left, 'money') }),
+        p.feeDeals < list.length ? ` · ${p.feeDeals} מתוך ${list.length} עסקאות` : ''],
     }));
   }
   // האריח המודגש תופס שתי עמודות
@@ -320,8 +334,8 @@ export function renderOverview(root, { snapshots, scope = 'open', unit = 'hours'
       el('td', {}, [m.budget > 0 ? meterCell(m.util, m.status) : el('span', { class: 'muted', text: 'אין תקציב' })]),
       // data-label — במסך צר הטבלה נערמת לכרטיסים, והתווית מוצגת ליד המספר
       el('td', { class: 'num', dataset: { label: 'בוצע / תקציב' }, text: `${fmtU(m.actual, unit, s.deal)} / ${fmtU(m.budget, unit, s.deal)}` }),
-      el('td', { class: `num ${m.remaining < 0 ? 'neg' : ''}`.trim(), dataset: { label: 'יתרה' }, text: fmtU(m.remaining, unit, s.deal) }),
-      el('td', { class: `num ${eac !== null && eac > m.budget ? 'is-risk' : ''}`.trim(), dataset: { label: 'תחזית' }, text: eac === null ? '—' : fmtU(eac, unit, s.deal) }),
+      el('td', { class: `num ${m.budget > 0 && m.remaining < 0 ? 'neg' : ''}`.trim(), dataset: { label: 'יתרה' }, text: m.budget > 0 ? fmtU(m.remaining, unit, s.deal) : '—' }),
+      el('td', { class: `num ${eac !== null && m.budget > 0 && eac > m.budget ? 'is-risk' : ''}`.trim(), dataset: { label: 'תחזית' }, text: eac === null ? '—' : fmtU(eac, unit, s.deal) }),
       el('td', { class: 'c-trend' }, trend.length > 1
         ? [el('span', { class: 'trend', html: sparkline(trend, {
           width: 104, height: 30, budget: m.budget, cls: `spark--${m.status}`, tips: months.map((r, i) => tipFor(r.key, trend[i])),
@@ -346,8 +360,6 @@ export function renderOverview(root, { snapshots, scope = 'open', unit = 'hours'
   ]);
 
   // ---- דורש תשומת לב ----
-  const alerts = list.flatMap((s) => urgent(s, unit).map((a) => ({ ...a, deal: s.deal })))
-    .sort((a, b) => (a.level === b.level ? 0 : a.level === 'over' ? -1 : 1));
   const items = alerts.map((a) => el('li', { class: 'alist__item' }, [el('button', {
     class: 'alist__btn', type: 'button',
     dataset: { action: 'open-alert', id: a.deal.id, teamId: a.teamId || '' },

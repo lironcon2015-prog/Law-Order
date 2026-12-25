@@ -1,7 +1,7 @@
 // ui-profit.js — טאב הרווחיות: הכנסה מול עלות פנימית, יעד שיעור רווחיות, מנופים, תרחישים וסימולטור.
 // הכל ב-₪ (העלות היא כסף מעצם הגדרתה). החישוב עצמו ב-model.computeProfit — כאן רק תצוגה.
 
-import { fmtMoney, fmtHours, marginTone } from './model.js';
+import { fmtMoney, fmtHours, marginTone, isOpenDeal, FEE_MODELS, feeLabelOf } from './model.js';
 import { el, icon, card, tile, tileBar, table, emptyState, button, iconButton, infoTip, seg, fact } from './ui-kit.js';
 import { ring } from './charts.js';
 
@@ -16,6 +16,18 @@ const td = (content, cls = '') => el('td', { class: cls || null }, typeof conten
 
 export const PROFIT_BASES = [['plan', 'תקציב'], ['actual', 'עד היום'], ['eac', 'תחזית לסיום']];
 const BASIS_LABEL = Object.fromEntries(PROFIT_BASES);
+
+/** ההכנסה היא מה שהלקוח משלם, ולכן היא תלויה במודל שכר הטרחה (model.revenueRule) */
+const REVENUE_IS = {
+  value: 'ההכנסה היא שווי השעות לפי תעריף.',
+  cap: 'ההכנסה היא שווי השעות לפי תעריף, עד התקרה. מעל התקרה ההכנסה נעצרת והעלות ממשיכה.',
+  fixed: 'ההכנסה היא השכ"ט הקבוע שהלקוח משלם, בלי קשר למספר השעות.',
+  retainer: 'ההכנסה היא הסכום החודשי כפול מספר החודשים, בלי קשר למספר השעות.',
+};
+const TO_DATE_IS = {
+  fixed: 'ב"עד היום" ההכנסה היא מלוא השכ"ט, מול העלות שנצברה עד עכשיו. הרווחיות תרד ככל שהעבודה מתקדמת.',
+  retainer: 'ב"עד היום" ההכנסה היא הסכום החודשי כפול החודשים שחלפו, כולל החודש הנוכחי.',
+};
 
 /** הסימולטור → תרחיש למנוע */
 export function simToScenario(sim, P) {
@@ -33,6 +45,8 @@ export function renderProfitTab(root, { snap, P, basis, by = 'team', sim }) {
   // הבסיס שנבחר — ואם אין בו שעות (תחזית שאין, ביצוע שעוד לא דווח) — הבסיס הראשי
   const key = !P.bases[basis] || !P.bases[basis].hours ? P.mainKey : basis;
   const B = P.bases[key];
+  const flat = P.mode === 'flat';
+  const model = flat ? d.feeModel : P.mode;
 
   /* ---------- שורת היעד ---------- */
   const overridden = d.targetMargin !== null && d.targetMargin !== undefined;
@@ -72,6 +86,14 @@ export function renderProfitTab(root, { snap, P, basis, by = 'team', sim }) {
   if (P.unassignedHours > 0) {
     notes.push(el('div', { class: 'datanote' }, [icon('info'), el('span', { text: `${H(P.unassignedHours)} שעות ללא שיוך לשורת תקציב — בלי דרגה אין להן תעריף ועלות, ולכן אינן בחישוב.` })]));
   }
+  if (P.feeMissing) {
+    notes.push(el('div', { class: 'datanote datanote--warn' }, [icon('alert'),
+      el('span', { text: `מודל שכר הטרחה הוא "${FEE_MODELS.find((f) => f.id === d.feeModel).label}", אבל עוד לא הוזן סכום. עד אז ההכנסה מחושבת לפי שווי השעות.` }),
+      button('הגדרות העסקה', { action: 'set-tab', kind: 'ghost', dataset: { tab: 'settings' } })]));
+  }
+  if (flat && key === 'actual' && isOpenDeal(d)) {
+    notes.push(el('div', { class: 'datanote' }, [icon('info'), el('span', { text: TO_DATE_IS[model] })]));
+  }
   if (key !== basis) {
     notes.push(el('div', { class: 'datanote' }, [icon('info'), el('span', { text: basis === 'eac' ? 'אין עדיין תחזית לסיום (חסרים ביצוע, אחוז התקדמות או תאריכים) — מוצג התקציב.' : 'עוד לא דווחו שעות — מוצג התקציב.' })]));
   }
@@ -86,7 +108,7 @@ export function renderProfitTab(root, { snap, P, basis, by = 'team', sim }) {
   root.append(el('section', { class: 'tiles', style: '--tiles:5;--small:3', dataset: { region: 'hero' }, 'aria-label': 'מדדי רווחיות' }, [
     tile({
       cls: `tile--lead tile--${t === 'ok' ? 'ok' : t}`, label: leadLabel,
-      tip: 'רווח ÷ הכנסה. הכנסה = שווי השעות לפי תעריף, עד התקרה / השכ"ט המוסכם. עלות = שעות × עלות פנימית לשעה.',
+      tip: `רווח ÷ הכנסה. ${REVENUE_IS[model]} העלות היא שעות × עלות פנימית לשעה.${flat ? ` ${TO_DATE_IS[model]}` : ''}`,
       value: el('div', { class: 'tile__lead' }, [
         el('div', { class: 'tile__ring', html: ring(T > 0 && B.margin !== null ? Math.max(0, B.margin) / T : 0, t, { size: 84, stroke: 8, label: `רווחיות ${pc(B.margin)}` }) }, [
           el('span', { class: 'tile__pct num', text: pc(B.margin) }),
@@ -99,10 +121,13 @@ export function renderProfitTab(root, { snap, P, basis, by = 'team', sim }) {
       ]),
     }),
     tile({
-      label: 'הכנסה', tip: P.hasCap ? 'הנמוך מבין שווי השעות לפי תעריף לבין התקרה / השכ"ט המוסכם. מעל התקרה — ההכנסה נעצרת והעלות ממשיכה.' : 'עסקה שעתית: ההכנסה היא שווי השעות לפי תעריף.',
+      label: 'הכנסה', tip: REVENUE_IS[model],
       value: el('span', { class: 'tile__value' }, num(M(B.revenue))),
-      sub: B.capped ? ['שווי השעות ', num(M(B.value)), ' · ', el('span', { class: 'pf-neg' }, [num(M(B.value - B.revenue)), ' מעל התקרה'])]
-        : P.hasCap ? ['עד התקרה נותרו ', num(M(P.cap - B.value))] : ['לפי תעריף · ', num(M(B.avgRate)), ' לשעה'],
+      sub: B.capped ? ['שווי השעות ', num(M(B.value)), ' · ', el('span', { class: 'pf-neg' }, [num(M(B.value - B.revenue)), flat ? ' מעל השכ"ט' : ' מעל התקרה'])]
+        : P.mode === 'cap' ? ['עד התקרה נותרו ', num(M(P.fee - B.value))]
+          : model === 'retainer' ? [num(M(d.agreedFee)), ' לחודש × ', num(String(key === 'actual' ? P.monthsSoFar : P.months)), key === 'actual' ? ` מתוך ${P.months} חודשים` : ' חודשים']
+            : flat ? ['שווי השעות לפי תעריף ', num(M(B.value))]
+              : ['לפי תעריף · ', num(M(B.avgRate)), ' לשעה'],
       extra: tileBar(B.revenue, top, 'budget'),
     }),
     tile({
@@ -115,7 +140,7 @@ export function renderProfitTab(root, { snap, P, basis, by = 'team', sim }) {
       label: `שכ"ט נדרש ליעד ${Math.round(T * 100)}%`, tip: 'עלות ÷ (1 − יעד): ההכנסה שבה הרווחיות עומדת בדיוק ביעד.',
       value: el('span', { class: 'tile__value' }, num(M(B.required || 0), B.required > B.revenue ? 'is-over' : '')),
       sub: B.required > B.revenue
-        ? [num(Ms(B.required - B.revenue)), P.hasCap ? ' מעל השכ"ט המוסכם' : ' מעל ההכנסה']
+        ? [num(Ms(B.required - B.revenue)), flat && key !== 'actual' ? ' מעל השכ"ט המוסכם' : P.mode === 'cap' && B.capped ? ' מעל התקרה' : ' מעל ההכנסה']
         : ['ההכנסה מכסה את היעד · מרווח ', num(M(B.revenue - B.required))],
       extra: tileBar(B.required || 0, top, B.required > B.revenue ? 'over' : 'fc'),
     }),
@@ -131,7 +156,7 @@ export function renderProfitTab(root, { snap, P, basis, by = 'team', sim }) {
       td(pc(x.margin), `pf-t pf-t--${tt}`), td(pts(x.margin === null ? null : x.margin - T), `pf-t pf-t--${tt}`), td(M(x.required || 0)),
     ]);
   };
-  root.append(card({ title: 'תכנון · עד היום · סיום', info: 'אותה מתודולוגיה בשלוש נקודות זמן. התחזית לסיום מקרינה את הביצוע לפי ההתקדמות שדווחה (או לפי לוח הזמנים).', flush: true }, [
+  root.append(card({ title: 'תכנון · עד היום · סיום', info: `אותה מתודולוגיה בשלוש נקודות זמן. התחזית לסיום מקרינה את הביצוע לפי ההתקדמות שדווחה (או לפי לוח הזמנים).${flat ? ` ${TO_DATE_IS[model]}` : ''}`, flush: true }, [
     table(['', 'שעות', 'הכנסה', 'עלות', 'רווח', 'רווחיות', 'מול היעד', 'שכ"ט ליעד'].map((x) => ({ text: x })),
       ['plan', 'actual', 'eac'].map(baseRow).filter(Boolean), { cls: 'tbl--pf' }),
   ]));
@@ -144,22 +169,31 @@ export function renderProfitTab(root, { snap, P, basis, by = 'team', sim }) {
     el('div', { class: 'pf-lever__res' }, result),
   ]);
   const levers = [];
-  if (P.hasCap) {
-    const valueShort = L.fee.delta > 0 && L.fee.required > P.main.value;
-    levers.push(lever('coins', 'להעלות את השכ"ט', ['עד ', num(M(L.fee.required || 0)), ' · ', num(Ms(L.fee.delta)), ' · ', num(pc(L.fee.delta / P.cap))],
-      L.fee.delta <= 0 ? 'השכ"ט הנוכחי מספיק'
+  if (P.hasFee) {
+    const need = L.fee.required || 0;
+    const enough = L.fee.delta <= 0;
+    // רק בתקרה: ההכנסה לא עולה מעל שווי השעות, ולכן תקרה גבוהה ממנו לא מוסיפה דבר
+    const valueShort = P.mode === 'cap' && !enough && need > P.main.value;
+    levers.push(lever('coins', P.mode === 'cap' ? 'להעלות את התקרה' : 'להעלות את השכ"ט',
+      enough ? ['ליעד נדרשים ', num(M(need))]
+        : need <= P.fee ? 'שווי השעות עוד לא הגיע לתקרה'
+          : ['עד ', num(M(need)), ' · ', num(Ms(need - P.fee)), ' · ', num(pc((need - P.fee) / P.fee))],
+      enough ? (P.mode === 'cap' ? 'התקרה הנוכחית מספיקה' : 'השכ"ט הנוכחי מספיק')
         : valueShort ? el('span', { class: 'pf-neg' }, ['הגדלת התקרה לבדה לא תספיק — שווי השעות ', num(M(P.main.value))])
-          : ['תקרה חדשה ', num(M(L.fee.required))],
+          : P.mode === 'cap' ? ['תקרה חדשה ', num(M(need))]
+            : P.months ? [num(M(need / P.months)), ' לחודש'] : ['שכ"ט חדש ', num(M(need))],
       valueShort ? 'ההכנסה היא שווי השעות עד התקרה. כשהיעד דורש יותר משווי השעות, צריך גם תעריף גבוה יותר (או פחות שעות / תמהיל זול יותר).' : ''));
   } else if (L.rate) {
     levers.push(lever('coins', 'להעלות את התעריף הממוצע', ['ממוצע נוכחי ', num(M(L.rate.current)), ' לשעה'],
       L.rate.required > L.rate.current ? ['נדרש ', num(M(L.rate.required)), ' לשעה'] : 'התעריף הנוכחי מספיק'));
   }
   if (L.hoursCap) {
+    const allowed = L.hoursCap.remainingAllowed; const planned = Math.max(0, L.hoursCap.remainingPlanned);
     levers.push(lever('clock', 'להגביל את השעות', ['תקרת שעות כוללת ', num(H(L.hoursCap.maxHours))],
-      L.hoursCap.remainingAllowed < 0 ? el('span', { class: 'pf-neg' }, 'היעד כבר נשבר בשעות שבוצעו')
-        : ['נותרו ', num(H(L.hoursCap.remainingAllowed)), ' שעות במקום ', num(H(Math.max(0, L.hoursCap.remainingPlanned)))],
-      'בהנחה שהשכ"ט מגיע לתקרה, ובתמהיל הדרגות הנוכחי.'));
+      allowed < 0 ? el('span', { class: 'pf-neg' }, 'היעד כבר נשבר בשעות שבוצעו')
+        : allowed >= planned ? ['לא נדרש. צפויות עוד ', num(H(planned)), ' שעות מתוך ', num(H(allowed)), ' אפשריות']
+          : ['נותרו ', num(H(allowed)), ' שעות במקום ', num(H(planned))],
+      P.mode === 'cap' ? 'בהנחה ששווי השעות מגיע לתקרה, ובתמהיל הדרגות הנוכחי.' : 'לפי השכ"ט המוסכם ובתמהיל הדרגות הנוכחי.'));
   }
   if (L.leverage) {
     levers.push(lever('layers', 'להוריד דרג (מינוף)', L.leverage.name.replace('מינוף — ', ''),
@@ -179,7 +213,7 @@ export function renderProfitTab(root, { snap, P, basis, by = 'team', sim }) {
   const rows = P.breakdown(key, by);
   const byLabel = { team: 'צוות', role: 'דרגה', person: 'איש צוות' }[by];
   root.append(card({
-    title: `רווחיות לפי ${byLabel}`, sub: `${BASIS_LABEL[key]} · ${P.hasCap ? 'ההכנסה מתחלקת לפי שווי השעות לפי תעריף' : 'הכנסה = שווי השעות'}`, flush: true,
+    title: `רווחיות לפי ${byLabel}`, sub: `${BASIS_LABEL[key]} · ${P.hasFee ? 'ההכנסה מתחלקת לפי שווי השעות לפי תעריף' : 'הכנסה = שווי השעות'}`, flush: true,
     tools: [seg([['team', 'צוות'], ['role', 'דרגה'], ['person', 'אדם']], by, 'set-profit-by', 'by', { cls: 'seg--sm', label: 'פילוח' })],
   }, [
     table([byLabel, by === 'person' ? 'עלות לשעה' : null, 'שעות', 'הכנסה', 'עלות', 'רווח', 'רווחיות מול היעד', 'חלק מהרווח'].filter(Boolean).map((x) => ({ text: x })),
@@ -256,9 +290,9 @@ function simControls(sim, P) {
   if (P.ladder.length > 2 && mid.id !== low.id) items.push(slider('shift2', `העברת שעות ${mid.name} → ${low.name}`, 0, 100, 5, sim.shift2 || 0, (v) => `${v}%`, 'מהשעות שנותרו'));
   items.push(slider('writeOff', 'הנחה / מחיקה בחיוב', 0, 30, 1, sim.writeOff || 0, (v) => `${v}%`, 'אחוז מההכנסה שלא ייגבה'));
   items.push(el('label', { class: 'pf-sl' }, [
-    el('span', { class: 'pf-sl__h' }, [el('span', { text: P.hasCap ? 'תקרה / שכ"ט לבדיקה' : 'שכ"ט קבוע לבדיקה' })]),
-    el('input', { class: 'input num', type: 'number', min: '0', step: '1000', value: sim.fee || '', placeholder: P.hasCap ? M(P.cap) : 'לפי שעות', dataset: { sim: 'fee' }, 'aria-label': 'שכ"ט לבדיקה' }),
-    el('span', { class: 'muted pf-small', text: P.hasCap ? 'ריק = השכ"ט המוסכם' : 'ריק = שעתי (שווי השעות)' }),
+    el('span', { class: 'pf-sl__h' }, [el('span', { text: { cap: 'תקרה לבדיקה', flat: 'שכ"ט לבדיקה', value: 'שכ"ט קבוע לבדיקה' }[P.mode] })]),
+    el('input', { class: 'input num', type: 'number', min: '0', step: '1000', value: sim.fee || '', placeholder: P.hasFee ? M(P.fee) : 'לפי שעות', dataset: { sim: 'fee' }, 'aria-label': 'שכ"ט לבדיקה' }),
+    el('span', { class: 'muted pf-small', text: P.hasFee ? `לכל העסקה. ריק = ${feeLabelOf(P.deal)}` : 'ריק = שעתי (שווי השעות)' }),
   ]));
   return el('div', { class: 'pf-sims' }, items);
 }
@@ -269,13 +303,13 @@ export function fillSimOut(out, P, sim) {
   const { lines, totals: x } = P.runScenario(sc);
   const T = P.target;
   const tone = marginTone(x.margin, T, P.warnPts);
-  const fee = sc.fee || P.cap;
-  const maxH = Number.isFinite(fee) && x.avgCost > 0 ? (fee * (1 - sc.writeOff) * (1 - T)) / x.avgCost : null;
+  const fee = sc.fee || P.fee;   // 0 = שעתי, ההכנסה היא שווי השעות
+  const maxH = fee > 0 && x.avgCost > 0 ? (fee * (1 - sc.writeOff) * (1 - T)) / x.avgCost : null;
   const insight = x.margin === null ? 'אין הכנסה בתרחיש הזה.'
     : x.margin >= T ? `התרחיש עומד ביעד, עם מרווח של ${((x.margin - T) * 100).toFixed(1)} נקודות.`
-      : `חסרות ${((T - x.margin) * 100).toFixed(1)} נקודות ליעד. ${!Number.isFinite(fee) ? `צריך תעריף ממוצע של ${M(x.required / Math.max(1, x.hours))} לשעה.`
-        : x.required > x.value * (1 - sc.writeOff) ? `הגדלת התקרה לבדה לא תספיק — שווי השעות ${M(x.value)}. צריך גם תעריף גבוה יותר${maxH ? `, או לעצור על ${H(maxH)} שעות בסך הכל` : ''}.`
-          : `צריך שכ"ט של ${M(x.required)}${maxH ? `, או לעצור על ${H(maxH)} שעות בסך הכל` : ''}.`}`;
+      : `חסרות ${((T - x.margin) * 100).toFixed(1)} נקודות ליעד. ${!fee ? `צריך תעריף ממוצע של ${M(x.required / Math.max(1, x.hours))} לשעה.`
+        : P.mode === 'cap' && x.required > x.value * (1 - sc.writeOff) ? `הגדלת התקרה לבדה לא תספיק — שווי השעות ${M(x.value)}. צריך גם תעריף גבוה יותר${maxH ? `, או לעצור על ${H(maxH)} שעות בסך הכל` : ''}.`
+          : `צריך ${P.mode === 'cap' ? 'תקרה' : 'שכ"ט'} של ${M(x.required)}${maxH ? `, או לעצור על ${H(maxH)} שעות בסך הכל` : ''}.`}`;
   out.replaceChildren(
     el('div', { class: 'facts facts--lg facts--2' }, [
       fact('רווחיות', pc(x.margin), tone === 'ok' ? '' : 'neg'), fact('רווח', M(x.profit), x.profit < 0 ? 'neg' : ''),
@@ -284,12 +318,12 @@ export function fillSimOut(out, P, sim) {
       fact('הכנסה לשעה', M(x.avgRate)), fact('עלות לשעה', M(x.avgCost)),
     ]),
     el('div', { class: `insight${tone === 'ok' ? '' : ' insight--warn'}` }, [icon('trending'), el('span', { text: insight })]),
-    waterfall(lines, x, T, P),
+    waterfall(lines, x, T, P, out.clientWidth),
   );
 }
 
 /** גרף מפל: הכנסה ← עלות לפי דרגה ← רווח, מול קו היעד */
-function waterfall(lines, x, T, Pr) {
+function waterfall(lines, x, T, Pr, room) {
   const byRole = new Map();
   for (const l of lines) {
     const k = l.roleName;
@@ -298,9 +332,11 @@ function waterfall(lines, x, T, Pr) {
   const order = Pr.ladder.map((r) => r.name);
   const costs = [...byRole.entries()].filter(([, v]) => v > 0).sort((a, b) => (order.indexOf(a[0]) + 99 * (order.indexOf(a[0]) < 0)) - (order.indexOf(b[0]) + 99 * (order.indexOf(b[0]) < 0)));
   const steps = [['הכנסה', x.revenue, 'base'], ...costs.map(([n, v]) => [`עלות ${n}`, -v, 'neg']), ['רווח', x.profit, x.profit >= x.revenue * T ? 'ok' : 'end']];
-  const W = 560, Hh = 150, n = steps.length, bw = Math.min(74, (W / n) * 0.62), gap = n > 1 ? (W - bw * n) / (n - 1) : 0;
-  const topV = Math.max(x.revenue, 1);
-  const y = (v) => Hh - (Math.max(0, v) / topV) * Hh;
+  // רוחב הציור = המקום בפועל, כדי שהכיתוב לא יתכווץ בנייד. בצר — "עלות" והדרגה בשתי שורות
+  const W = Math.min(560, Math.max(280, room || 560)), narrow = W < 460;
+  const Hh = 150, n = steps.length, bw = Math.min(74, (W / n) * 0.62), gap = n > 1 ? (W - bw * n) / (n - 1) : 0;
+  const topV = Math.max(x.revenue, 1), low = Math.min(0, x.profit);   // בהפסד העמודות יורדות מתחת לקו האפס
+  const y = (v) => ((topV - v) / (topV - low)) * Hh;
   let run = 0;
   const k = (v) => `${v < 0 ? '−' : ''}₪${Math.round(Math.abs(v) / 1000).toLocaleString('en-US')}K`;
   const bars = steps.map(([label, v, kind], i) => {
@@ -310,13 +346,14 @@ function waterfall(lines, x, T, Pr) {
     const yt = y(b), yb = y(a);
     return `<rect class="wf wf--${kind}" x="${xPos.toFixed(1)}" y="${yt.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(2, yb - yt).toFixed(1)}" rx="4"/>
       <text class="wf__v" x="${(xPos + bw / 2).toFixed(1)}" y="${(yt - 6).toFixed(1)}">${k(v)}</text>
-      <text class="wf__l" x="${(xPos + bw / 2).toFixed(1)}" y="${Hh + 18}">${escTxt(label)}</text>`;
+      ${(narrow ? label.split(/ (.+)/).filter(Boolean) : [label]).map((t, row) => `<text class="wf__l" x="${(xPos + bw / 2).toFixed(1)}" y="${Hh + 18 + row * 15}">${escTxt(t)}</text>`).join('')}`;
   }).join('');
   const ty = y(x.revenue * T);
   return el('figure', { class: 'pf-wf', 'aria-label': 'גרף מפל: מהכנסה לרווח' }, [
-    el('div', { html: `<svg viewBox="0 -22 ${W} ${Hh + 50}" width="100%" style="direction:ltr" role="img">${bars}
-      <line class="wf__tgt" x1="0" x2="${W}" y1="${ty.toFixed(1)}" y2="${ty.toFixed(1)}"/>
-      <text class="wf__tl" x="${(bw + 8).toFixed(1)}" y="${(ty - 5).toFixed(1)}" text-anchor="start">רווח ביעד ${escTxt(M(x.revenue * T))}</text></svg>` }),
+    el('div', { html: `<svg viewBox="0 -22 ${W} ${Hh + (narrow ? 62 : 50)}" width="100%" style="direction:ltr" role="img">${bars}
+      ${low < 0 ? `<line class="ch-base" x1="0" x2="${W}" y1="${y(0).toFixed(1)}" y2="${y(0).toFixed(1)}"/>` : ''}
+      <line class="wf__tgt" x1="0" x2="${W}" y1="${ty.toFixed(1)}" y2="${ty.toFixed(1)}"/></svg>` }),
+    el('figcaption', { class: 'pf-wf__cap' }, [el('i', { 'aria-hidden': 'true' }), 'רווח ביעד ', num(M(x.revenue * T))]),
   ]);
 }
 const num0 = (v) => Number(v) || 0;

@@ -6,22 +6,23 @@
 //   • כל שינוי נכתב לקובץ תוך שנייה וחצי.
 //   • לפני הכתיבה הראשונה בכל יום — הגרסה הקודמת נשמרת ב"גיבויים" (30 ימים אחרונים).
 //   • שני הצדדים השתנו → המשתמש בוחר, והצד שנדחה נשמר ב"גיבויים". שום דבר לא נדרס בשקט.
+//   • כמה חלונות פתוחים באותו דפדפן — אותו מסד ואותו קובץ: הסנכרון רץ בכל רגע בחלון אחד בלבד.
 // הדפדפן מבקש אישור גישה לתיקייה אחרי כל הפעלה מחדש (לחיצה אחת) — מגבלת דפדפן, לא ניתן לעקוף.
 
 import * as db from './db.js';
 import * as store from './store.js';
 import * as fileStore from './file-store.js';
-import { uid, todayISO } from './model.js';
+import { uid, localISO, todayISO } from './model.js';
 
 const DIRTY_KEY = 'lb_wfDirty';
 const DEVICE_KEY = 'lb_device';
+const LOCK = 'lexbudget-work-folder';
 const WRITE_DELAY = 1500;
 const POLL_MS = 20000;
 
 const status = { state: 'none', name: '', savedAt: '', err: '', waiting: false };
 let hooks = { onLoaded() {}, onStatus() {}, canLoad: () => true, resolveConflict: async () => null };
 let applying = false;      // טעינה מהתיקייה כותבת ל-DB — אסור שתיחשב שינוי של המשתמש
-let mutSeq = 0;
 let timer = null;
 let chain = Promise.resolve();
 
@@ -29,7 +30,8 @@ const ls = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch { /* מצב פרטי */ } },
 };
-const isDirty = () => ls.get(DIRTY_KEY) === '1';
+// חותמת ייחודית לכל שינוי ולא דגל: מי שסיים לכתוב לקובץ מנקה רק את מה שהוא עצמו כתב, גם כשחלון אחר שינה בינתיים
+const isDirty = () => !!ls.get(DIRTY_KEY);
 function deviceId() {
   let id = ls.get(DEVICE_KEY);
   if (!id) { id = uid('dev'); ls.set(DEVICE_KEY, id); }
@@ -56,9 +58,17 @@ async function refreshState() {
   setStatus({ state: perm === 'granted' ? 'ready' : 'prompt', name: rec.handle.name, savedAt: rec.savedAt || '', err: '' });
 }
 
+/** מנעול בין חלונות של אותו דפדפן. דפדפן בלי תמיכה — ממשיך בלי מנעול */
+async function exclusive(fn) {
+  if (!navigator.locks?.request) return fn();
+  let ran = false;
+  try { return await navigator.locks.request(LOCK, () => { ran = true; return fn(); }); }
+  catch (err) { if (ran) throw err; return fn(); }
+}
+
 /** כל פעולות הסנכרון רצות בתור אחד — כתיבה וטעינה לעולם לא חופפות */
 function enqueue(fn) {
-  chain = chain.then(fn).catch((err) => {
+  chain = chain.then(() => exclusive(fn)).catch((err) => {
     console.warn('תיקיית העבודה', err);
     setStatus({ state: 'err', err: err?.message || 'הגישה לתיקייה נכשלה' });
   });
@@ -75,7 +85,7 @@ async function load(remote, sig) {
 }
 
 async function write(prevText, remote) {
-  const seq = mutSeq;
+  const stamp = ls.get(DIRTY_KEY);
   const rec = await fileStore.workFolderRec();
   // הגרסה שהייתה בתיקייה בתחילת היום נשמרת פעם אחת — לפני שדורסים אותה
   if (prevText) {
@@ -86,16 +96,17 @@ async function write(prevText, remote) {
   const revision = Math.max(Number(remote?.meta?.revision) || 0, Number(String(rec?.sig || '').split('|')[0]) || 0) + 1;
   data.meta = { revision, savedAt: new Date().toISOString(), device: deviceId(), saved_by: 'LexBudget' };
   await fileStore.writeWorkFile(JSON.stringify(data), { sig: sigOf(data.meta), savedAt: data.meta.savedAt });
-  if (seq === mutSeq) ls.set(DIRTY_KEY, null); else schedule();   // שינוי שנכנס תוך כדי כתיבה — ייכתב בסבב הבא
+  if (ls.get(DIRTY_KEY) === stamp) ls.set(DIRTY_KEY, null); else schedule();   // שינוי שנכנס תוך כדי כתיבה — ייכתב בסבב הבא
   setStatus({ state: 'ready', savedAt: data.meta.savedAt, err: '', waiting: false });
 }
 
-const stampName = () => new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+/** חותמת זמן לשם קובץ, לפי השעון המקומי */
+export const stampName = (now = new Date()) => `${localISO(now)}-${[now.getHours(), now.getMinutes()].map((n) => String(n).padStart(2, '0')).join('-')}`;
 
 async function syncNow() {
   if (status.state !== 'ready' && status.state !== 'err') return;
+  const rec = await fileStore.workFolderRec({ fresh: true });
   if ((await fileStore.workFolderPermission()) !== 'granted') return refreshState();
-  const rec = await fileStore.workFolderRec();
   const file = await fileStore.readWorkFile();
   const remote = file.exists ? parse(file.text) : null;
   // קובץ בשם שלנו שאינו קריא (נפגם / באמצע סנכרון ענן) — לא דורסים אותו
@@ -136,10 +147,15 @@ export async function init(h) {
   hooks = { ...hooks, ...h };
   db.onDataWrite(() => {
     if (applying) return;
-    mutSeq += 1;
-    ls.set(DIRTY_KEY, '1');
+    ls.set(DIRTY_KEY, uid('w'));
     if (status.state === 'ready') schedule();
     else hooks.onStatus(getStatus());
+  });
+  // חיבור, ניתוק או שמירה בחלון אחר — אותה תיקייה גם כאן
+  db.onRemoteWrite(async (stores) => {
+    if (!stores.has('localPrefs')) return;
+    await fileStore.workFolderRec({ fresh: true });
+    refreshState();
   });
   await refreshState();
   if (status.state === 'ready') await check();

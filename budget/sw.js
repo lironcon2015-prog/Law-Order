@@ -1,8 +1,8 @@
 // sw.js — Service Worker של LexBudget (scope נפרד: /budget/).
 // app-shell = network-first (פרסומים נכנסים לתוקף מיד), פונטים/אייקונים = cache-first.
-// offline עובד מלא: כל הנתונים ב-IndexedDB, ה-shell במטמון.
+// offline עובד מלא: ה-shell כאן במטמון, הנתונים ב-IndexedDB ובתיקיית העבודה.
 
-const CACHE = 'lexbudget-v49';
+const CACHE = 'lexbudget-v50';
 
 const ASSETS = [
   './',

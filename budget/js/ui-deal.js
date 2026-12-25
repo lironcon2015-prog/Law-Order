@@ -4,11 +4,12 @@
 
 import {
   DEAL_STATUSES, FEE_MODELS, defaultTeamTag as teamTagDefault, teamTag, aggregateByRole, NO_ROLE, aggregateTeams, aggregateByKind, round2, fmtMoney, fmtPct, progressByPeriod, dealReview,
- FEATURES } from './model.js';
+  feeLabelOf, factorPct, MAX_FACTOR_PCT, FEATURES,
+} from './model.js';
 import { ring, sparkline } from './charts.js';
 import {
-  el, icon, ICONS, measure, fmtU, fmtDelta, valueNodes, pctText, toneOf, meterCell, paintMeter,
-  unitSwitch, seg, menu, button, iconButton, emptyState, fmtDate, isFoldOpen, setFold, teamSlot, teamTagEl, dealRing, dealSubline,
+  el, icon, ICONS, measure, fmtU, fmtDelta, valueNodes, pctText, toneOf, meterCell, paintMeter, paintPct,
+  unitSwitch, seg, menu, button, iconButton, emptyState, fmtDate, isFoldOpen, setFold, teamSlot, teamTagEl, dealRing,
   tile, tileBar, infoTip, chips, sortButton,
 } from './ui-kit.js';
 
@@ -43,7 +44,8 @@ export function renderDealHeader(root, { snap, tab, unit }) {
   const moreMenu = menu({
     iconOnly: true, iconName: 'more', title: 'פעולות נוספות', cls: 'btn btn--sm btn-icon',
     items: [
-      { label: 'הזנת שעות ידנית', action: 'add-progress', icon: 'edit' },
+      // בטאב הדיווחים שתי דרכי הקליטה נמצאות באזור ההעלאה, ולכן אינן מוצגות שוב בכותרת
+      ...(tab === 'reports' ? [] : [{ label: 'הזנת שעות ידנית', action: 'add-progress', icon: 'edit' }]),
       { label: 'ייבוא תקציב מאקסל', action: 'import-budget', icon: 'upload' },
       '-',
       { label: 'שכפול העסקה כתבנית', action: 'duplicate-deal', icon: 'copy' },
@@ -70,7 +72,7 @@ export function renderDealHeader(root, { snap, tab, unit }) {
         tab === 'settings' || tab === 'profit' ? null : unitSwitch(unit),
         exportMenu,
         moreMenu,
-        button('ייבוא דוח שעות', { action: 'import-progress', iconName: 'upload', kind: 'primary', title: 'דוח שעות או חשבון — XLSX, CSV או PDF. אפשר גם לגרור קובץ לכל מקום במסך' }),
+        tab === 'reports' ? null : button('ייבוא דוח שעות', { action: 'import-progress', iconName: 'upload', kind: 'primary', title: 'דוח שעות או חשבון — XLSX, CSV או PDF. אפשר גם לגרור קובץ לכל מקום במסך' }),
       ]),
     ]),
     el('nav', { class: 'tabs', role: 'tablist', 'aria-label': 'אזורי העסקה' }, TABS.map(([id, label, ic]) => el('button', {
@@ -104,6 +106,7 @@ export function kpiTiles(snap, unit) {
   const live = r.inProgress;   // עסקה פעילה: תחזית לסיום · עסקה שנסגרה: הפער מהתקציב
   const fee = money && snap.hasFee ? snap.agreedFee : 0;
   const top = Math.max(est || 0, m.budget || 0, m.actual || 0, live && hasEac ? eac : 0, fee) || 1;
+  const noBudget = !(m.budget > 0);   // אין מול מה למדוד — לא "חריגה" ולא "תקין"
   const over = m.remaining < 0;
   const value = (n, opts = {}) => el('span', { class: `tile__value${opts.lg ? ' tile__value--lg' : ''}` }, valueNodes(n, unit, { deal: d, cls: opts.cls || '' }));
 
@@ -118,12 +121,13 @@ export function kpiTiles(snap, unit) {
     tile({
       cls: `tile--lead tile--${m.status}`, label: live ? 'בוצע עד היום' : 'בפועל',
       value: el('div', { class: 'tile__lead' }, [
-        el('div', { class: 'tile__ring', html: ring(m.util, m.status, { size: 84, stroke: 8, label: `ניצול ${pctText(m.util)}` }) }, [
-          el('span', { class: `tile__pct num ${toneOf(m.status)}`.trim(), text: pctText(m.util) }),
+        el('div', { class: 'tile__ring', html: ring(m.util, m.status, { size: 84, stroke: 8, label: noBudget ? 'אין תקציב' : `ניצול ${pctText(m.util)}` }) }, [
+          el('span', { class: `tile__pct num ${toneOf(m.status)}`.trim(), text: noBudget ? '—' : pctText(m.util) }),
         ]),
         el('div', { class: 'tile__leadtext' }, [
           value(m.actual, { lg: true }),
-          el('span', { class: 'tile__sub' }, [over ? 'חריגה של ' : 'נותרו ', ...valueNodes(Math.abs(m.remaining), unit, { deal: d, cls: over ? 'is-over' : '' })]),
+          el('span', { class: 'tile__sub' }, noBudget ? ['לא הוגדר תקציב']
+            : [over ? 'חריגה של ' : 'נותרו ', ...valueNodes(Math.abs(m.remaining), unit, { deal: d, cls: over ? 'is-over' : '' })]),
           el('span', { class: 'tile__note', text: snap.lastReportAt ? `דיווח אחרון ${fmtDate(snap.lastReportAt)}` : 'טרם דווחו שעות' }),
         ]),
       ]),
@@ -135,15 +139,15 @@ export function kpiTiles(snap, unit) {
   ];
 
   if (live) {
-    const gap = hasEac ? round2(eac - m.budget) : null;
-    const tone = gap !== null && gap > 0 ? (eac > m.budget * 1.05 ? 'over' : 'risk') : '';
+    const gap = hasEac && !noBudget ? round2(eac - m.budget) : null;
+    const tone = gap !== null && gap > 0 ? 'risk' : '';   // תחזית היא אזהרה, לא חריגה — אותו צבע כמו בתיק
     tiles.push(tile({
       label: 'תחזית לסיום',
       tip: hasEac
         ? `${snap.eacBasis}: הביצוע עד היום מוקרן לסיום העסקה. ${snap.eacBasis === 'לפי התקדמות שדווחה' ? `התקדמות מדווחת ${fmtPct(r.progressPct / 100)}.` : ''}`.trim()
         : 'אין עדיין בסיס לתחזית — הזן אחוז התקדמות או תאריכי עסקה בהגדרות.',
       value: hasEac ? value(eac, { cls: tone ? `is-${tone}` : '' }) : el('span', { class: 'tile__value tile__value--none', text: '—' }),
-      sub: gap === null ? 'הזן התקדמות בהגדרות'
+      sub: !hasEac ? 'הזן התקדמות בהגדרות' : gap === null ? 'אין תקציב להשוואה'
         : [el('span', { class: `num ${tone ? `is-${tone}` : ''}`.trim(), text: fmtDelta(gap, unit, d) }), gap > 0 ? ' מעל התקציב' : ' מתחת לתקציב'],
       extra: hasEac ? tileBar(eac, top, tone || 'fc') : null,
     }));
@@ -151,8 +155,9 @@ export function kpiTiles(snap, unit) {
     const gap = round2(m.actual - m.budget);
     tiles.push(tile({
       label: 'פער מהתקציב',
-      value: el('span', { class: `tile__value num ${gap > 0 ? 'is-over' : ''}`.trim(), text: fmtDelta(gap, unit, d) }),
-      sub: gap > 0 ? 'חריגה' : 'בתוך התקציב',
+      value: noBudget ? el('span', { class: 'tile__value tile__value--none', text: '—' })
+        : el('span', { class: `tile__value num ${gap > 0 ? 'is-over' : ''}`.trim(), text: fmtDelta(gap, unit, d) }),
+      sub: noBudget ? 'לא הוגדר תקציב' : gap > 0 ? 'חריגה' : 'בתוך התקציב',
     }));
   }
 
@@ -160,7 +165,7 @@ export function kpiTiles(snap, unit) {
     const ref = hasEac ? eac : m.actual;
     const gap = round2(snap.agreedFee - ref);
     tiles.push(tile({
-      label: d.feeModel === 'capped' ? 'תקרת שכ"ט' : 'שכ"ט מוסכם',
+      label: feeLabelOf(d),
       tip: `שכ"ט פחות שווי השעות עד היום: ${fmtMoney(snap.margin)}${snap.marginPct === null ? '' : ` (${fmtPct(snap.marginPct, 1)})`}.${FEATURES.profit ? ' הרווחיות מול העלות הפנימית — בטאב "רווחיות".' : ''}`,
       value: el('span', { class: 'tile__value num', text: fmtU(snap.agreedFee, 'money', d) }),
       sub: [hasEac ? 'מול התחזית: ' : 'מול הביצוע: ', el('span', { class: `num ${gap < 0 ? 'is-over' : ''}`.trim(), text: fmtDelta(gap, 'money', d) })],
@@ -183,6 +188,13 @@ export function alertsCallout(snap, unit) {
     .sort((a, b) => LEVEL_ORDER[a.level] - LEVEL_ORDER[b.level]);
   if (!list.length) return null;
   const worst = list[0].level;
+  // "התראות" = חריגה או סיכון, ואותו מספר מופיע בתג שבתיק. הערות המעקב נספרות בנפרד
+  const follow = list.filter((a) => a.level === 'watch').length;
+  const urgent = list.length - follow;
+  const title = [
+    urgent ? (urgent === 1 ? 'התראה אחת' : `${urgent} התראות`) : '',
+    follow ? (follow === 1 ? 'הערת מעקב אחת' : `${follow} הערות מעקב`) : '',
+  ].filter(Boolean).join(' · ');
   const key = `alerts:${snap.deal.id}`;
   const box = el('details', {
     class: `callout${worst === 'over' ? ' callout--over' : worst === 'risk' ? ' callout--risk' : ''}`,
@@ -192,7 +204,7 @@ export function alertsCallout(snap, unit) {
   box.append(
     el('summary', { class: 'callout__head' }, [
       icon(worst === 'watch' ? 'info' : 'alert'),
-      el('span', { class: 'callout__title', text: list.length === 1 ? 'התראה אחת' : `${list.length} התראות` }),
+      el('span', { class: 'callout__title', text: title }),
       el('span', { class: 'callout__first', text: list[0].text }),
       el('span', { class: 'callout__toggle', text: 'הצג הכל' }),
     ]),
@@ -211,7 +223,7 @@ export function alertsCallout(snap, unit) {
    טאב התקציב
    ============================================================ */
 
-const statusRank = (s) => ({ over: 0, risk: 1, watch: 2, ok: 3 }[s] ?? 3);
+const statusRank = (s) => ({ over: 0, risk: 1, none: 2, watch: 2, ok: 3 }[s] ?? 3);
 const finite = (v) => (Number.isFinite(v) ? v : (v > 0 ? 1e12 : -1e12));
 
 /*
@@ -553,6 +565,7 @@ function teamSheet(team, { snap, rateCard, unit }) {
     ]));
   }
 
+  const ownFactor = team.overrunFactor === null ? '' : factorPct(team.overrunFactor);
   const tm = measure(team, unit);
   const foot = money
     ? [
@@ -583,11 +596,11 @@ function teamSheet(team, { snap, rateCard, unit }) {
       button('פריסה לפי אנשי צוות', { action: 'split-by-person', iconName: 'users', kind: 'ghost', dataset: { teamId: team.id }, title: 'שורה לכל עורך דין — לתמחור לפי אדם' }),
       el('span', { class: 'spacer' }),
       el('label', { class: 'inline-field' }, [
-        'מקדם חריגה', infoTip('ריק = המקדם של העסקה. 0.2 = תוספת של 20% לשעות המוערכות.'),
+        'מקדם חריגה (%)', infoTip('התוספת לשעות המוערכות בצוות הזה, באחוזים: 20 = תוספת של 20%. ריק = המקדם של העסקה.'),
         el('input', {
-          class: 'cell-input', type: 'number', step: '0.05', min: '0', max: '2',
-          value: team.overrunFactor === null ? '' : String(team.overrunFactor), placeholder: String(d.overrunFactor),
-          dataset: { field: 'overrunFactor', teamId: team.id },
+          class: 'cell-input', type: 'number', step: '5', min: '0', max: String(MAX_FACTOR_PCT),
+          value: ownFactor, placeholder: factorPct(d.overrunFactor),
+          dataset: { field: 'overrunFactor', teamId: team.id, saved: ownFactor },
         }),
       ]),
       el('label', { class: 'inline-field' }, ['תגית',
@@ -642,8 +655,7 @@ export function refreshComputed(snap, { unit = 'hours', selected = new Set() } =
   };
   const setMeter = (key, util, status) => {
     paintMeter(q(`${key}-meter`), util, status);
-    const pct = q(`${key}-pct`);
-    if (pct) { pct.textContent = pctText(util); pct.className = `mcell__pct num ${toneOf(status)}`.trim(); }
+    paintPct(q(`${key}-pct`), util, status);
   };
   const swap = (region, fresh) => {
     const node = document.querySelector(`[data-region="${region}"]`);
@@ -705,14 +717,13 @@ export function refreshComputed(snap, { unit = 'hours', selected = new Set() } =
   swap('dist', distribution(snap, unit));
   if (selected.size) swap('selbar', selectionBar(snap, selected, unit));
 
-  // הניצול בסרגל הצד וברשימת התיק
+  // טבעת הניצול של העסקה — בכותרת, בסרגל הצד וברשימת התיק
   const m = measure(snap, unit);
-  setMeter(`dl-${d.id}`, m.util, m.status);
-  const side = document.querySelector(`.side__deal[data-id="${CSS.escape(d.id)}"]`);
-  if (side) {
-    const val = side.querySelector('.side__deal-val');
-    if (val) { val.textContent = pctText(m.util); val.className = `side__deal-val num ${toneOf(m.status)}`.trim(); }
-    const dot = side.querySelector('.dot');
-    if (dot) dot.className = `dot${m.status === 'over' || m.status === 'risk' ? ` dot--${m.status}` : ''}`;
+  const util = m.budget > 0 ? m.util : NaN;
+  const id = CSS.escape(d.id);
+  for (const node of document.querySelectorAll(`.dhead__id .dring, .side__deal[data-id="${id}"] .dring, .ditem[data-id="${id}"] .dring`)) {
+    node.replaceWith(dealRing(util, m.status, { size: parseFloat(node.style.getPropertyValue('--d')), withPct: !!node.querySelector('b') }));
   }
+  const val = document.querySelector(`.side__deal[data-id="${id}"] .side__deal-val`);
+  if (val) { val.textContent = m.budget > 0 ? pctText(m.util) : ''; val.className = `side__deal-val num ${toneOf(m.status)}`.trim(); }
 }

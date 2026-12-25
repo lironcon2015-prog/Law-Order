@@ -1,12 +1,12 @@
 // ui-reports.js — טאב הדיווחים (קליטת שעות, גרף שריפה, יומן לפי חודש, מקורות, חלוקה בין צוותים)
 // ומודאלי הקליטה: הזנה ידנית, ייבוא דוח, אלוקציה, איש צוות חדש ופריסה לפי אנשים.
 
-import { num, round2, progressByPeriod, sourceLabel, splitsTotal, todayISO, fmtMoney } from './model.js';
+import { num, round2, progressByPeriod, sourceLabel, splitsTotal, isFullSplit, todayISO, fmtMoney, fmtHours } from './model.js';
 import { burnLine } from './charts.js';
 import { TARGET_FIELDS } from './importer.js';
 import {
   el, icon, ICONS, fmtU, pctText, monthLabel, fmtDate, seg, button, iconButton, field, card, table,
-  emptyState, foldPanel, isFoldOpen, setFold, infoTip,
+  emptyState, foldPanel, isFoldOpen, setFold, infoTip, notice,
 } from './ui-kit.js';
 
 const PERIODS = [['day', 'יומי'], ['week', 'שבועי'], ['month', 'חודשי']];
@@ -72,7 +72,7 @@ export function renderReportsTab(root, { snap, unit = 'hours', period = 'week', 
     sub: money ? 'עלות השעות שדווחו (שעות × תעריף התכנון) מול התקציב' : 'שעות שדווחו מול שעות התקציב',
     tools: seg(PERIODS.map(([id, label]) => [id, label]), period, 'set-period', 'period', { cls: 'seg--sm', label: 'תקופה' }),
   }, [
-    el('div', { class: 'chartbox', html: burnLine(rows.map((r) => ({ label: shortPeriod(r.key, period), title: periodLabel(r.key, period), cumulative: cum(r) })), budget, { fmt: U, axisFmt: axisFmt(unit), width: 1040, height: 290 }) }),
+    el('div', { class: 'chartbox', html: burnLine(rows.map((r) => ({ label: shortPeriod(r.key, period), title: periodLabel(r.key, period), cumulative: cum(r) })), budget, { fmt: U, axisFmt: axisFmt(unit), room: root.clientWidth - 40 }) }),
     tableFold,
   ]));
 
@@ -191,6 +191,9 @@ function logRow(p, { teamName, lineLabel, valueOf, U, money }) {
       money && !p.lineId ? el('span', { class: 'muted', title: 'בלי שיוך לשורה אין תעריף', text: '—' }) : el('span', { text: U(valueOf(p.hours, p.lineId)) }),
       num(p.allocPct) && round2(num(p.allocPct)) !== 100
         ? el('span', { class: 'sub', text: money ? `${round2(num(p.allocPct))}% מהדיווח` : `${round2(num(p.allocPct))}% מתוך ${fmtU(p.sourceHours, 'hours')}` }) : null,
+      // סך שהוקלד בגיליון, וחלק ממנו כבר מופיע בדוח — נספר רק מה שמעבר לדוח
+      !p.superseded && num(p.enteredHours) !== num(p.hours)
+        ? el('span', { class: 'sub', text: `מתוך ${U(valueOf(p.enteredHours, p.lineId))} שהוקלדו. היתר כבר בדוח` }) : null,
     ]),
     el('td', {}, [el('span', { class: `pill pill--${SOURCE_PILL[p.source] || 'muted'}`, text: sourceLabel(p.source) })]),
     el('td', { class: 'muted', text: p.superseded ? `הוחלף ע"י ${p.supersededBy}` : (p.note || p.fileName || '') }),
@@ -272,7 +275,7 @@ export function allocEditor({ personKey: key, splits, teams, hours = 0 }) {
     box.append(el('div', { class: 'alloc__row' }, [
       el('select', { class: 'select select--sm', dataset: { imp: 'allocLine', personKey: key, idx: String(idx) } },
         lineOptionsFor(teams, `${sp.teamId}|${sp.lineId}`)),
-      splits.length > 1 || total !== 100
+      splits.length > 1 || !isFullSplit(splits)
         ? el('span', { class: 'alloc__pct' }, [
           el('input', {
             class: 'input input--sm num', type: 'number', min: '0', max: '100', step: '1',
@@ -296,7 +299,7 @@ export function allocEditor({ personKey: key, splits, teams, hours = 0 }) {
     el('button', { class: 'linkbtn', type: 'button', dataset: { action: 'alloc-add', personKey: key } }, [icon('plus'), 'צוות נוסף']),
     el('button', { class: 'linkbtn', type: 'button', dataset: { action: 'alloc-new-member', personKey: key } }, [icon('users'), 'איש צוות חדש']),
     splits.length > 1
-      ? el('span', { class: `pill pill--${Math.abs(total - 100) < 0.01 ? 'ok' : 'over'}`, text: `סה"כ ${round2(total)}%` })
+      ? el('span', { class: `pill pill--${isFullSplit(splits) ? 'ok' : 'over'}`, text: `סה"כ ${isFullSplit(splits) ? 100 : round2(total)}%` })
       : null,
   ]));
   return box;
@@ -395,11 +398,40 @@ function step(n, title, { meta = null, aside = null, collapsible = false, open =
   return el(collapsible ? 'details' : 'section', { class: 'istep', open: collapsible && open ? '' : null }, [head, el('div', { class: 'istep__body' }, body)]);
 }
 
+
+/** שורות שנקלטות אחרת ממה שכתוב בקובץ, או שנראות כמו טעות בו — מוצג לפני הקליטה */
+export function importWarnings({ badDates, badPeriods, longDays }) {
+  const out = [];
+  const rowsWith = (n) => (n === 1 ? 'בשורה אחת' : `ב-${n} שורות`);
+  if (badDates.count) out.push(`${rowsWith(badDates.count)} התאריך לא נקרא. למשל "${badDates.sample}" יירשם בתאריך ${fmtDate(badDates.date)}.`);
+  if (badPeriods.count) out.push(`${rowsWith(badPeriods.count)} תקופת החיוב לא נקראה (למשל "${badPeriods.sample}"), ולכן הכפילויות בהן מזוהות לפי תאריך הביצוע.`);
+  if (longDays.length) {
+    const d = longDays[0];
+    out.push(`יותר מ-24 שעות ביום אחד: ${d.person || 'ללא שם'}, ${fmtHours(d.hours)} שעות ב-${fmtDate(d.date)}${longDays.length > 1 ? `, ועוד ${longDays.length - 1} מקרים` : ''}. כדאי לבדוק שעמודת השעות היא הנכונה.`);
+  }
+  return out;
+}
+
+const US_DATES = 'התאריכים בקובץ כתובים בסדר אמריקאי (חודש/יום/שנה), וכך הם נקראו.';
+
+/** מה לעשות בשורות שכבר דווחו — אותו שדה בדוח של עסקה אחת ובדוח מצרפי */
+function overlapField({ overlap, sourceKind, replaced, hint = null }) {
+  const doc = sourceKind === 'invoice' ? ['חשבונות', 'דוחות שעות'] : ['דוחות שעות', 'חשבונות'];
+  return [
+    field('שורות שכבר דווחו בעבר', el('select', { class: 'select', dataset: { imp: 'overlap' } }, [
+      el('option', { value: 'skip', text: 'דלג עליהן (מומלץ)', selected: overlap === 'skip' ? 'selected' : null }),
+      el('option', { value: 'replace', text: 'החלף את הדיווחים הקודמים של אותה תקופה', selected: overlap === 'replace' ? 'selected' : null }),
+      el('option', { value: 'add', text: 'הוסף בכל זאת (ייספר פעמיים)', selected: overlap === 'add' ? 'selected' : null }),
+    ]), hint, { note: true }),
+    overlap === 'replace' ? notice(`${replaced ? `${replaced} דיווחים קודמים יוחלפו בתוכן הקובץ` : 'לא נמצאו דיווחים קודמים להחלפה'}. מוחלפים רק ${doc[0]} של אותם אנשים ולאותה תקופה. ${doc[1]}, הזנות ידניות ואנשים שאינם בקובץ לא נמחקים.`, replaced ? 'warn' : '') : null,
+  ].filter(Boolean);
+}
+
 export function renderProgressImportPreview({
-  sheets, sheetIndex, headerRow, mapping, people, peopleAlloc, cumulative, sourceKind = 'import', teams, records,
-  unmatched, skipped, duplicates = 0, dateRange = null, overlap = 'skip',
-  billPeriods = [], knownPeriods = [], peopleMatch = {}, sub = false, matter = null, dealName = '',
+  sheets, sheetIndex, headerRow, mapping, people, peopleAlloc, cumulative, sourceKind = 'import', teams,
+  res, plan, overlap = 'skip', knownPeriods = [], billedPeriods = [], peopleMatch = {}, sub = false, matter = null, dealName = '',
 }) {
+  const { records, unmatched, skipped, duplicates, dateRange, billPeriods } = res;
   const wrap = el('div', { class: 'import' });
   // לאיזו עסקה נכנסות השעות — ומה הדוח עצמו אומר על התיק
   if (!sub) {
@@ -441,26 +473,19 @@ export function renderProgressImportPreview({
 
   // תקופת החיוב שזוהתה בדוח — זו הזהות שמונעת כפילות בין דוחות
   if (billPeriods.length) {
-    const already = billPeriods.filter((b) => knownPeriods.includes(b));
-    docBody.push(el('div', { class: `notice${already.length ? ' notice--over' : ''}` }, [
-      icon(already.length ? 'alert' : 'info'),
-      el('span', { text: already.length
-        ? `תקופת חיוב ${already.join(', ')} כבר יובאה לעסקה — השורות שלה יזוהו ככפילות.`
-        : `זוהתה תקופת חיוב: ${billPeriods.join(', ')}. הזיהוי מול דוחות אחרים ייעשה לפיה.` }),
-    ]));
+    docBody.push(knownPeriods.length
+      ? notice(`לתקופת חיוב ${knownPeriods.join(', ')} כבר יובא ${sourceKind === 'invoice' ? 'חשבון' : 'דוח שעות'}. שורות של מי שכבר דווח בה מזוהות ככפילות.`, 'over')
+      : notice(`זוהתה תקופת חיוב: ${billPeriods.join(', ')}. הזיהוי מול דוחות אחרים ייעשה לפיה.`));
   }
+  if (billedPeriods.length) docBody.push(notice(`לתקופת חיוב ${billedPeriods.join(', ')} כבר נקלט חשבון, והוא הקובע: שורות הדוח של אותם אנשים יישמרו ביומן ולא ייספרו.`));
+  if (res.dateOrder === 'mdy') docBody.push(notice(US_DATES));
   // חפיפה בין דוחות — רלוונטי רק בדוח לתקופה
   if (!cumulative) {
-    docBody.push(field('שורות שכבר דווחו בעבר', el('select', { class: 'select', dataset: { imp: 'overlap' } }, [
-      el('option', { value: 'skip', text: 'דלג עליהן (מומלץ)', selected: overlap === 'skip' ? 'selected' : null }),
-      el('option', { value: 'replace', text: 'החלף את מה שיובא בטווח התאריכים של הדוח', selected: overlap === 'replace' ? 'selected' : null }),
-      el('option', { value: 'add', text: 'הוסף בכל זאת (ייספר פעמיים)', selected: overlap === 'add' ? 'selected' : null }),
-    ]),
-    `זיהוי לפי שורת תקציב + ${billPeriods.length ? 'תקופת חיוב' : 'תאריך'} + שם. ${duplicates ? `זוהו ${duplicates} שורות שכבר דווחו.` : 'לא זוהתה חפיפה עם דיווחים קיימים.'}${
-      dateRange ? ` הדוח מכסה ${fmtDate(dateRange.from)} עד ${fmtDate(dateRange.to)}.` : ''}`, { note: true }));
-    if (overlap === 'replace' && dateRange) {
-      docBody.push(el('div', { class: 'notice notice--warn' }, [icon('alert'), el('span', { text: `כל מה שיובא בעבר לטווח ${fmtDate(dateRange.from)}–${fmtDate(dateRange.to)} (לשורות שבדוח) יימחק ויוחלף בתוכן הקובץ. הזנה ידנית לא תיפגע.` })]));
-    }
+    docBody.push(...overlapField({
+      overlap, sourceKind, replaced: plan.replaces.length,
+      hint: `זיהוי לפי שורת תקציב + ${billPeriods.length ? 'תקופת חיוב' : 'תאריך'} + שם. ${duplicates ? `זוהו ${duplicates} שורות שכבר דווחו.` : 'לא זוהתה חפיפה עם דיווחים קיימים.'}${
+        dateRange ? ` הדוח מכסה ${fmtDate(dateRange.from)} עד ${fmtDate(dateRange.to)}.` : ''}`,
+    }));
   }
   // חלק מדוח מצרפי: הגדרות המסמך נקבעות במסך הדוח ומשותפות לכל התיקים
   if (sub) wrap.append(el('div', { class: 'notice' }, [icon('info'), el('span', { text: 'כאן משייכים את האנשים של התיק הזה לשורות התקציב של העסקה. סוג המסמך והטיפול בכפילויות נקבעים במסך הדוח המצרפי.' })]));
@@ -499,10 +524,7 @@ export function renderProgressImportPreview({
   /* ---- 3. שיוך אנשים לשורות התקציב — כולל אלוקציה של אותו אדם בין כמה צוותים ---- */
   if (people.length) {
     const missing = people.filter((p) => !(peopleAlloc[p.key] || []).length).length;
-    const offBalance = people.filter((p) => {
-      const t = splitsTotal(peopleAlloc[p.key] || []);
-      return t > 0 && Math.abs(t - 100) > 0.01;
-    }).length;
+    const offBalance = people.filter((p) => splitsTotal(peopleAlloc[p.key]) > 0 && !isFullSplit(peopleAlloc[p.key])).length;
     wrap.append(step(3, 'שיוך לשורות התקציב', {
       meta: `${people.length} שמות`,
       aside: [
@@ -548,8 +570,9 @@ export function renderProgressImportPreview({
 
   /* ---- 4. תצוגה מקדימה ---- */
   // רק מה שבאמת ייקלט: שורה בלי שיוך לא נקלטת, וכפילות מדולגת במצב "דלג"
-  const counted = records.filter((r) => (r.lineId || r.teamId) && (cumulative || overlap !== 'skip' || !r.duplicate));
+  const counted = plan.list;
   const totalHours = counted.reduce((s, r) => s + num(r.hours), 0);
+  const warnings = importWarnings(res).map((text) => notice(text, 'warn'));
   wrap.append(step(people.length ? 4 : 3, 'תצוגה מקדימה', {
     meta: `${counted.length} דיווחים · ${fmtU(totalHours, 'hours')} שעות ייקלטו`,
     aside: [
@@ -557,7 +580,7 @@ export function renderProgressImportPreview({
       skipped ? el('span', { class: 'pill pill--muted', text: `${skipped} שורות דולגו` }) : null,
       unmatched.length ? el('span', { class: 'pill pill--over', text: `ללא שיוך: ${unmatched.slice(0, 3).join(', ')}${unmatched.length > 3 ? '…' : ''}` }) : null,
     ],
-  }, records.length ? [el('div', { class: 'tbl-scroll' }, el('table', { class: 'tbl tbl--compact' }, [
+  }, records.length ? [...warnings, el('div', { class: 'tbl-scroll' }, el('table', { class: 'tbl tbl--compact' }, [
     el('thead', {}, el('tr', {}, [el('th', { text: 'תאריך' }), el('th', { text: 'עורך דין' }), el('th', { text: 'שעות' }), el('th', { text: 'הערה' })])),
     el('tbody', {}, records.slice(0, 60).map((r) => el('tr', { class: (!r.lineId || (r.duplicate && overlap === 'skip')) ? 'row--dupe' : '' }, [
       el('td', { class: 'num', text: fmtDate(r.date) }),
@@ -583,10 +606,10 @@ const MATTER_HOW = {
 
 export function renderMultiImportPreview({
   sheets, sheetIndex, header, mapping, matterMode, splitMode, parts, unassigned, deals,
-  cumulative, sourceKind = 'import', overlap = 'skip', notice = '',
+  cumulative, sourceKind = 'import', overlap = 'skip', message = '',
 }) {
   const wrap = el('div', { class: 'import' });
-  if (notice) wrap.append(el('div', { class: 'notice notice--warn' }, [icon('alert'), el('span', { text: notice })]));
+  if (message) wrap.append(notice(message, 'warn'));
 
   /* ---- 1. המסמך ---- */
   const docBody = [];
@@ -611,13 +634,9 @@ export function renderMultiImportPreview({
       el('option', { value: '1', text: 'סך מצטבר מתחילת העסקה', selected: cumulative ? 'selected' : null }),
     ])),
   ]));
-  if (!cumulative) {
-    docBody.push(field('שורות שכבר דווחו בעבר', el('select', { class: 'select', dataset: { imp: 'overlap' } }, [
-      el('option', { value: 'skip', text: 'דלג עליהן (מומלץ)', selected: overlap === 'skip' ? 'selected' : null }),
-      el('option', { value: 'replace', text: 'החלף את מה שיובא בטווח התאריכים של הדוח', selected: overlap === 'replace' ? 'selected' : null }),
-      el('option', { value: 'add', text: 'הוסף בכל זאת (ייספר פעמיים)', selected: overlap === 'add' ? 'selected' : null }),
-    ])));
-  }
+  const sum = (f) => parts.reduce((s, p) => s + (f(p.stats || {}) || 0), 0);
+  if (!cumulative) docBody.push(...overlapField({ overlap, sourceKind, replaced: sum((s) => s.replaced) }));
+  if (parts.some((p) => p.stats?.dateOrder === 'mdy')) docBody.push(notice(US_DATES));
   if (unassigned.rows) {
     docBody.push(el('div', { class: 'notice notice--warn' }, [icon('alert'), el('span', { text: `${unassigned.rows} שורות חיוב (${fmtU(unassigned.hours, 'hours')} שעות) אינן משויכות לאף תיק — הן לא ייקלטו.` })]));
   }
@@ -625,8 +644,9 @@ export function renderMultiImportPreview({
 
   /* ---- 2. התיקים שבדוח ---- */
   const open = parts.filter((p) => !p.target).length;
-  const missing = parts.reduce((s, p) => s + (p.stats?.missing || 0), 0);
-  const total = parts.reduce((s, p) => s + (p.stats?.hours || 0), 0);
+  const missing = sum((s) => s.missing);
+  const total = parts.reduce((s, p) => s + (p.done ? 0 : p.stats?.hours || 0), 0);
+  const odd = parts.filter((p) => !p.done && p.stats?.warnings.length);
   const tbody = parts.map((p) => {
     const st = p.stats;
     const how = MATTER_HOW[p.how];
@@ -637,7 +657,7 @@ export function renderMultiImportPreview({
       ]),
       el('td', { class: 'num', text: String(p.rows.length) }),
       el('td', { class: 'num', text: fmtU(p.hours, 'hours') }),
-      el('td', {}, [el('select', { class: 'select select--sm', dataset: { imp: 'matterTarget', key: p.key }, 'aria-label': `עסקה לתיק ${p.label}` }, [
+      el('td', {}, [el('select', { class: 'select select--sm', dataset: { imp: 'matterTarget', key: p.key }, 'aria-label': `עסקה לתיק ${p.label}`, disabled: p.done ? '' : null }, [
         el('option', { value: '', text: '— בחר עסקה —', selected: p.target ? null : 'selected' }),
         el('option', { value: 'new', text: '＋ עסקה חדשה…' }),
         el('option', { value: 'skip', text: 'דלג — לא לקלוט', selected: p.target === 'skip' ? 'selected' : null }),
@@ -648,10 +668,10 @@ export function renderMultiImportPreview({
           : st.missing ? el('span', { class: 'pill pill--risk', text: `${st.missing} מתוך ${st.people} ללא שיוך` })
             : el('span', { class: 'pill pill--ok', text: `${st.people} משויכים` }),
         ' ',
-        button('שיוך', { action: 'multi-people', size: 'sm', dataset: { key: p.key }, title: 'שיוך האנשים של התיק לשורות התקציב' }),
+        p.done ? null : button('שיוך', { action: 'multi-people', size: 'sm', dataset: { key: p.key }, title: 'שיוך האנשים של התיק לשורות התקציב' }),
       ]),
       el('td', { class: 'num', text: st ? fmtU(st.hours, 'hours') : '—' }),
-      el('td', { class: 'muted', text: !st ? (p.target === 'skip' ? 'לא ייקלט' : 'ממתין לשיוך')
+      el('td', { class: 'muted', text: p.done ? 'נקלט' : !st ? (p.target === 'skip' ? 'לא ייקלט' : 'ממתין לשיוך')
         : `${st.records} דיווחים${st.duplicates && overlap === 'skip' && !cumulative ? ` · ${st.duplicates} כבר דווחו` : ''}` }),
     ]);
   });
@@ -667,6 +687,8 @@ export function renderMultiImportPreview({
       el('thead', {}, el('tr', {}, ['תיק בדוח', 'שורות', 'שעות בדוח', 'עסקה במערכת', 'אנשים', 'שעות לקליטה', 'מצב'].map((t) => el('th', { text: t })))),
       el('tbody', {}, tbody),
     ])),
+    ...odd.slice(0, 4).map((p) => notice(`תיק "${p.label}": ${p.stats.warnings.join(' ')}`, 'warn')),
+    odd.length > 4 ? notice(`ב-${odd.length - 4} תיקים נוספים יש הערות דומות. הן מופיעות במסך "שיוך" של כל תיק.`, 'warn') : null,
     el('label', { class: 'inline-check' }, [
       el('input', { type: 'checkbox', checked: 'checked', dataset: { imp: 'rememberPeople' } }),
       el('span', { text: 'לזכור את שיוך האנשים לייבוא הבא' }),

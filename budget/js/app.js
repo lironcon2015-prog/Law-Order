@@ -4,10 +4,11 @@
 import * as store from './store.js';
 import * as db from './db.js';
 import {
-  computeDeal, dealReview, aggregateByKind, uid, num, round2, fmtPct, fmtHours, roundUpHours, sourceLabel,
-  DEFAULT_TEAM_NAMES, DEAL_STATUSES,
+  dealReview, aggregateByKind, uid, num, round2, fmtPct, fmtHours, roundUpHours, sourceLabel,
+  DEFAULT_TEAM_NAMES, DEAL_STATUSES, FEE_MODELS, feeLabelOf, feeNoteOf,
   FEATURES, computeProfit, normalizeCosts, normalizeScenario, describeScenario, normRoleName, fmtMoney,
-  normalizeSplits, splitsTotal, isOpenDeal, todayISO, monthEndISO, cleanTag, teamTag, defaultTeamTag,
+  normalizeSplits, splitsTotal, isFullSplit, isOpenDeal, todayISO, monthEndISO, cleanTag, teamTag, defaultTeamTag,
+  personKey, fuzzyPersonMatch, personCandidates, readFactorPct,
 } from './model.js';
 import * as ui from './ui.js';
 import * as fileStore from './file-store.js';
@@ -17,9 +18,8 @@ import { downloadWorkbook, buildWorkbook } from './xlsx-write.js';
 import { pdfToSheets, isPdf } from './pdf-table.js';
 import {
   detectHeaderRow, guessMapping, parseBudgetSheet, collectPeople,
-  rowsToProgress, sheetBody, personKey, fuzzyPersonMatch, pickBestSheet, parseEmailList,
-  guessContactMapping, rowsToContacts, CONTACT_FIELDS,
-  splitByMatter, matchMatterToDeal, parseMatterLabel,
+  rowsToProgress, sheetBody, pickBestSheet, parseEmailList, pickContactSheet, rowsToContacts,
+  splitByMatter, matchMatterToDeal, parseMatterLabel, matchBudgetTeams,
 } from './importer.js';
 
 /* ============================================================
@@ -96,7 +96,9 @@ let importCtx = null;
 // הייבוא פועל על העסקה הפתוחה — או, בדוח מצרפי, על העסקה של החלק הנוכחי (importCtx.dealId)
 const impDealId = () => importCtx?.dealId || state.dealId;
 const impSnap = () => state.snapshots.get(impDealId()) || null;
-const impRows = () => importCtx.bodyRows || sheetBody(importCtx.sheets[importCtx.sheetIndex].rows, importCtx.headerRow);
+/** נעשתה בחירה במסך הייבוא — סגירה שלו תשאל קודם */
+const markImportTouched = () => { (importCtx.parent || importCtx).touched = true; };
+const impRows = () => importCtx.bodyRows || sheetBody(importCtx.sheets[importCtx.sheetIndex].rows, importCtx.headerRow, importCtx.mapping);
 
 /* ============================================================
    Bootstrap
@@ -126,17 +128,15 @@ async function init() {
     return;
   }
 
-  // שחזור מצב אחרון
+  // שחזור המסך האחרון שהיה פתוח — העסקה האחרונה רק אם היא המסך האחרון
   const lastDeal = localStorage.getItem(LS.deal);
-  if (lastDeal && store.getDeal(lastDeal)) {
+  const lastView = localStorage.getItem(LS.view);
+  if (['overview', 'rates', 'people'].includes(lastView)) state.view = lastView;
+  else if (lastDeal && store.getDeal(lastDeal)) {
     state.dealId = lastDeal;
     state.view = 'deal';
     // טאבים שבוטלו (חשבונות, בקרה, תחקיר) ממופים לטאב שקלט את התוכן שלהם
     state.tab = normTab(localStorage.getItem(LS.tab));
-  } else if (localStorage.getItem(LS.view) === 'rates') {
-    state.view = 'rates';
-  } else if (localStorage.getItem(LS.view) === 'people') {
-    state.view = 'people';
   }
 
   store.setMutationListener(() => { markDirty(); });
@@ -144,6 +144,7 @@ async function init() {
   bindEvents();
   registerSW();
   render();
+  store.watchOtherWindows(redrawWhenIdle);
 
   // תיקיית העבודה: אם הקובץ שבה חדש ממה שבדפדפן — הוא נטען עכשיו (ואז render נוסף)
   workFolder.init({
@@ -163,13 +164,7 @@ async function init() {
    ============================================================ */
 
 function rebuildSnapshots() {
-  state.snapshots = new Map();
-  for (const deal of store.cache.deals) {
-    state.snapshots.set(deal.id, computeDeal({
-      deal, teams: store.cache.teams, entries: store.cache.entries,
-      rateCard: store.rateCardFor(deal), progress: store.cache.progress, people: store.cache.people,
-    }));
-  }
+  state.snapshots = new Map(store.cache.deals.map((deal) => [deal.id, store.snapshotOf(deal.id)]));
 }
 
 function currentSnapshot() {
@@ -224,7 +219,7 @@ function render() {
       ui.renderReportsTab(page, {
         snap, unit: state.unit, period: state.progressPeriod,
         sources: store.dataSourcesOf(snap.deal.id, { costOf: costOfRecord(snap) }),
-        allocation: store.allocationBreakdown(snap.deal.id),
+        allocation: store.allocationBreakdown(snap.deal.id, snap),
       });
     } else if (state.tab === 'analysis') {
       ui.renderAnalysisTab(page, { snap, unit: state.unit });
@@ -232,6 +227,8 @@ function render() {
       ui.renderProfitTab(page, { snap, P: profitOf(snap), basis: state.profitBasis, by: state.profitBy, sim: simState(snap.deal.id) });
     } else {
       ui.renderDealSettings(page, { snap, rateCards: store.cache.rateCards });
+      const form = document.getElementById('deal-form');
+      savedForm.set(form, formValues(form));
       refreshFolderState();
     }
     return;
@@ -275,13 +272,9 @@ function costOfRecord(snap) {
 
 /** רענון קל: מעדכן רק תאים מחושבים (בזמן הקלדה בגיליון התקציב) */
 function refreshLive() {
-  const deal = store.getDeal(state.dealId);
-  if (!deal) return;
-  const snap = computeDeal({
-    deal, teams: store.cache.teams, entries: store.cache.entries,
-    rateCard: store.rateCardFor(deal), progress: store.cache.progress, people: store.cache.people,
-  });
-  state.snapshots.set(deal.id, snap);
+  const snap = store.snapshotOf(state.dealId);
+  if (!snap) return;
+  state.snapshots.set(snap.deal.id, snap);
   ui.refreshComputed(snap, { unit: state.unit, selected: state.selectedTeams });
 }
 
@@ -290,8 +283,9 @@ async function refreshFolderState() {
   const box = document.getElementById('docs-folder-state');
   if (!box) return;
   const deal = store.getDeal(state.dealId);
+  const [dealFolder, legacy] = await Promise.all([deal ? fileStore.dealFolderName(deal) : '', fileStore.legacyFolderName()]);
   const wf = workFolder.getStatus();
-  ui.renderFolderState(box, { state: wf.state, name: wf.name, dealFolder: deal ? fileStore.dealFolderName(deal) : '', legacy: await fileStore.legacyFolderName() });
+  ui.renderFolderState(box, { state: wf.state, name: wf.name, dealFolder, legacy });
 }
 
 /** מרענן את כותרת העסקה (תגיות + סרגל) בלי לרנדר מחדש את הטופס שבו המשתמש עובד */
@@ -374,17 +368,42 @@ function resolveWorkFolderConflict({ remote, firstConnect }) {
   });
 }
 
+/** חלון הגיבוי פתוח? בו מחברים את תיקיית העבודה, ואין בו הזנה שטעינה תמחק */
+const inBackupModal = () => els.modal.open && !!document.getElementById('wf-panel');
+
 /** טעינה מהתיקייה מחליפה את כל הנתונים — לא עושים אותה באמצע הקלדה או מודאל פתוח */
 function canLoadFromFolder() {
-  if (els.modal.open) return false;
+  if (els.modal.open && !inBackupModal()) return false;
   const a = document.activeElement;
   return !(a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName));
+}
+
+/* החלפת המסך שלא ביוזמת המשתמש (שינוי מחלון אחר, גרסה חדשה) ממתינה לרגע פנוי:
+   לא באמצע הקלדה, חלון פתוח, גרירה, או בין לחיצה לשחרור — אחרת הלחיצה נופלת על מסך אחר. */
+let pressEnds = 0;
+function whenIdle(fn) {
+  const free = Date.now() > pressEnds && !document.querySelector('.dragging') && !els.modal.open && canLoadFromFolder();
+  if (free) return fn();
+  setTimeout(() => whenIdle(fn), 500);
+}
+
+/** חלון אחר של המערכת שמר שינוי. הנתונים כבר רועננו בזיכרון (store.watchOtherWindows) — נשאר לצייר */
+let redrawQueued = false;
+function redrawWhenIdle() {
+  if (redrawQueued) return;
+  redrawQueued = true;
+  whenIdle(() => {
+    redrawQueued = false;
+    if (state.dealId && !store.getDeal(state.dealId)) { state.dealId = null; state.view = 'overview'; }
+    render();
+  });
 }
 
 function onWorkFolderLoaded() {
   if (state.dealId && !store.getDeal(state.dealId)) { state.dealId = null; state.view = 'overview'; }
   ui.toast('הנתונים נטענו מתיקיית העבודה');
   render();
+  if (inBackupModal()) openBackupModal();   // המספרים שבחלון מתעדכנים
 }
 
 function markDirty() {
@@ -411,11 +430,19 @@ function goDeal(id, tab) {
    Modal
    ============================================================ */
 
-function openModal({ title, body, actions = [], wide = false }) {
+/*
+ * חלון הזנה (form): Enter בשדה טקסט שומר, וסגירה אחרי הקלדה שואלת קודם.
+ * enter:false — חלון עם כמה שורות, שבו Enter באמצע ההקלדה לא אמור לשמור.
+ * back — חלון שנפתח מעל מסך הייבוא: Esc ו-✕ חוזרים אליו במקום לסגור את הייבוא כולו.
+ */
+let modalForm = null;   // { dirty, enter, back, asking } — החלון הפתוח
+
+function openModal({ title, body, actions = [], wide = false, form = false, enter = true, back = null }) {
   els.modalTitle.textContent = title;
   els.modalBody.replaceChildren(body);
   els.modalFoot.replaceChildren(...actions);
   els.modal.classList.toggle('modal--wide', !!wide);
+  modalForm = { form, dirty: false, enter, back, asking: null };
   if (!els.modal.open) els.modal.showModal();
   const first = els.modalBody.querySelector('input,select,textarea');
   if (first) setTimeout(() => first.focus(), 60);
@@ -423,10 +450,60 @@ function openModal({ title, body, actions = [], wide = false }) {
 
 function closeModal() {
   if (els.modal.open) els.modal.close();
+  clearModal();
+}
+
+function clearModal() {
   // ניקוי התוכן: טופס שנשאר במודאל הסגור ממשיך להיתפס בשאילתות DOM ובדלגציית האירועים
   els.modalBody.replaceChildren();
   els.modalFoot.replaceChildren();
+  modalForm = null;
   importCtx = null;
+}
+
+/** סגירה לבקשת המשתמש (Esc, ✕, "ביטול"). מה שהוקלד ולא נשמר לא נעלם בלי שאלה, באותו חלון */
+function askCloseModal() {
+  const m = modalForm;
+  if (!m) return closeModal();
+  if (m.asking) return m.asking();          // Esc שני — חזרה לעריכה
+  if (m.back) return m.back();
+  const touched = m.form ? m.dirty : !!(importCtx?.parent || importCtx)?.touched;
+  if (!touched) return closeModal();
+  const foot = [...els.modalFoot.childNodes];
+  const stay = btn('המשך עריכה', { primary: true });
+  const leave = btn('סגור בלי לשמור', { danger: true });
+  m.asking = () => {
+    m.asking = null;
+    els.modalFoot.replaceChildren(...foot);
+    els.modalBody.querySelector('input,select,textarea')?.focus();
+  };
+  stay.addEventListener('click', m.asking);
+  leave.addEventListener('click', closeModal);
+  els.modalFoot.replaceChildren(ui.el('p', { class: 'modal__ask', role: 'alert', text: 'מה שהוזן כאן עוד לא נשמר.' }), stay, leave);
+  stay.focus();
+}
+
+/** כפתור "ביטול" של חלון הזנה — עובר דרך אותה שאלה כמו Esc */
+function cancelBtn(label = 'ביטול') {
+  const cancel = btn(label);
+  cancel.addEventListener('click', askCloseModal);
+  return cancel;
+}
+
+function bindModal() {
+  const typed = () => { if (modalForm) modalForm.dirty = true; };
+  els.modalBody.addEventListener('input', typed);
+  els.modalBody.addEventListener('change', typed);
+  els.modalBody.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing || !modalForm?.form || !modalForm.enter) return;
+    if (!e.target.matches('input:not([type="checkbox"]):not([type="radio"]):not([type="search"])')) return;
+    e.preventDefault();
+    els.modalFoot.querySelector('.btn--primary:not(:disabled)')?.click();
+  });
+  // סגירה שהדפדפן יוזם (למשל כפתור "חזרה" בטלפון) — דרך אותה שאלה
+  els.modal.addEventListener('cancel', (e) => { e.preventDefault(); askCloseModal(); });
+  // האירוע מגיע באיחור: אם בינתיים נפתח חלון חדש, התוכן שלו לא נוגע לסגירה הקודמת
+  els.modal.addEventListener('close', () => { if (!els.modal.open) clearModal(); });
 }
 
 function btn(label, { primary = false, danger = false, action, iconName } = {}) {
@@ -453,7 +530,12 @@ function bindEvents() {
   document.addEventListener('input', onInput);
   document.addEventListener('change', onChange);
   document.addEventListener('submit', onSubmit);
-  els.modal.addEventListener('close', () => { importCtx = null; });
+  bindModal();
+  // לחיצה או גרירה שעוד לא הסתיימו — whenIdle ממתין להן, כדי שרענון לא יחליף כפתור באמצע לחיצה
+  document.addEventListener('pointerdown', () => { pressEnds = Infinity; }, true);
+  for (const ev of ['pointerup', 'pointercancel', 'dragend']) {
+    document.addEventListener(ev, () => { pressEnds = Date.now() + 300; }, true);
+  }
 
   els.fileInput.addEventListener('change', async () => {
     const file = els.fileInput.files?.[0];
@@ -487,7 +569,7 @@ function bindEvents() {
 
   window.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
-    if (els.modal.open) return closeModal();
+    if (els.modal.open) { e.preventDefault(); return askCloseModal(); }
     if (document.querySelector('.menu:not([hidden])')) return closeMenus(true);
     if (els.app.classList.contains('nav-open')) setNav(false);
   });
@@ -547,13 +629,19 @@ function openPersonPicker(teamId, lineId) {
   });
   const clear = btn('ללא שיוך', { iconName: 'close' });
   clear.addEventListener('click', async () => {
-    line.personId = ''; line.person = '';
-    await store.saveTeam(team);
+    await assignPerson(teamId, lineId, '');
     closeModal(); render();
   });
   const cancel = btn('ביטול');
   cancel.addEventListener('click', closeModal);
   openModal({ title: 'בחירת חבר צוות', body, actions: [clear, cancel] });
+}
+
+/** שיוך איש צוות לשורת תקציב. הצוות נקרא ברגע השמירה — החלון יכול להישאר פתוח זמן רב */
+async function assignPerson(teamId, lineId, personId) {
+  const team = store.getTeam(teamId);
+  if (!team?.lines.some((l) => l.id === lineId)) return;
+  await store.saveTeam({ id: teamId, lines: team.lines.map((l) => (l.id === lineId ? { ...l, personId, person: '' } : l)) });
 }
 
 /** סינון חי בחלון הבחירה — לפי מפתח הזהות, כך ש"כהן" מוצא גם "עו״ד דנה כהן" */
@@ -584,9 +672,7 @@ function openPersonModal(seed, onSaved) {
     ui.toast(`"${person.name}" נשמר בספריית אנשי הצוות`);
     if (onSaved) await onSaved(person);
   });
-  const cancel = btn('ביטול');
-  cancel.addEventListener('click', closeModal);
-  openModal({ title: seed?.id ? 'עריכת איש צוות' : 'איש צוות חדש', body, actions: [save, cancel] });
+  openModal({ title: seed?.id ? 'עריכת איש צוות' : 'איש צוות חדש', body, actions: [save, cancelBtn()], form: true });
 }
 
 function selectedPeopleIds() {
@@ -894,25 +980,15 @@ async function onClick(e) {
       return openPersonPicker(target.dataset.teamId, target.dataset.lineId);
 
     case 'pick-person': {
-      const ctx = pickerCtx;
-      if (!ctx) return;
-      const team = store.getTeam(ctx.teamId);
-      const line = team?.lines.find((l) => l.id === ctx.lineId);
-      if (!line) return closeModal();
-      line.personId = target.dataset.personId;
-      line.person = '';
-      await store.saveTeam(team);
+      if (!pickerCtx) return;
+      await assignPerson(pickerCtx.teamId, pickerCtx.lineId, target.dataset.personId);
       closeModal();
       return render();
     }
 
     case 'new-person-from-picker':
       return openPersonModal({ name: target.dataset.name || '' }, async (person) => {
-        const ctx = pickerCtx;
-        if (!ctx) return render();
-        const team = store.getTeam(ctx.teamId);
-        const line = team?.lines.find((l) => l.id === ctx.lineId);
-        if (line) { line.personId = person.id; line.person = ''; await store.saveTeam(team); }
+        if (pickerCtx) await assignPerson(pickerCtx.teamId, pickerCtx.lineId, person.id);
         render();
       });
 
@@ -956,7 +1032,7 @@ async function onClick(e) {
       return downloadPeopleTemplate();
 
     case 'import-people':
-      return pickFile((file) => startPeopleImport(file));
+      return pickFile((file) => startPeopleImport(file), TABLE_FILES);
 
     case 'import-emails':
       return startEmailsImport();
@@ -1038,8 +1114,8 @@ async function onClick(e) {
       input.addEventListener('blur', async () => {
         const next = cancelled ? original : cleanTag(input.value);
         // מה שמתאים לברירת המחדל לא נשמר כתגית — כך היא תמשיך להתעדכן עם שם הצוות
-        team.tag = next === defaultTeamTag(team.name) ? '' : next;
-        if (team.tag !== original) { await store.saveTeam(team); ui.toast(`התגית עודכנה: ${teamTag(team)}`); }
+        const tag = next === defaultTeamTag(team.name) ? '' : next;
+        if (tag !== original) ui.toast(`התגית עודכנה: ${teamTag(await store.saveTeam({ id: team.id, tag }))}`);
         render();
       }, { once: true });
       return;
@@ -1050,24 +1126,19 @@ async function onClick(e) {
       const team = store.getTeam(target.dataset.teamId);
       if (!team) return;
       const original = team.name;
-      const input = ui.el('input', {
-        class: 'trow__name-input', value: team.name, 'aria-label': 'שם הצוות',
-        dataset: { field: 'name', teamId: team.id },
-      });
+      const input = ui.el('input', { class: 'trow__name-input', value: team.name, 'aria-label': 'שם הצוות' });
       target.replaceWith(input);
       input.focus();
       input.select();
+      let cancelled = false;
       input.addEventListener('keydown', (ev) => {
         if (ev.key === 'Enter') { ev.preventDefault(); input.blur(); }
-        else if (ev.key === 'Escape') {
-          ev.preventDefault(); ev.stopPropagation();
-          input.value = original; team.name = original;
-          input.blur();
-        }
+        else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); cancelled = true; input.blur(); }
       });
       // שם ריק לא נשמר — חוזרים לשם הקודם
       input.addEventListener('blur', async () => {
-        if (!input.value.trim()) { team.name = original; await store.saveTeam(team); }
+        const name = input.value.trim();
+        if (!cancelled && name && name !== original) await store.saveTeam({ id: team.id, name });
         render();
       }, { once: true });
       return;
@@ -1239,7 +1310,9 @@ async function onClick(e) {
     case 'delete-team': {
       const team = store.getTeam(target.dataset.teamId);
       return confirmModal('מחיקת צוות', `למחוק את "${team?.name}"? רישומי הביצוע שלו יישמרו ויעברו למצב "ללא שיוך".`, async () => {
-        const snapshot = JSON.parse(JSON.stringify(team));
+        const now = store.getTeam(target.dataset.teamId);
+        if (!now) return render();
+        const snapshot = JSON.parse(JSON.stringify(now));
         const { count, entryIds } = await store.deleteTeam(target.dataset.teamId);
         state.selectedTeams.delete(target.dataset.teamId);
         state.expandedTeams.delete(target.dataset.teamId);
@@ -1303,7 +1376,7 @@ async function onClick(e) {
       return openAttachment(target.dataset.fileId);
 
     case 'import-budget':
-      return pickFile((file) => startBudgetImport(file));
+      return pickFile((file) => startBudgetImport(file), TABLE_FILES);
 
     case 'export-deal':
       return exportDealCSV();
@@ -1337,7 +1410,10 @@ async function onClick(e) {
       const dealId = target.dataset.id || state.dealId;
       const deal = store.getDeal(dealId);
       if (!deal) return;
-      return confirmModal('מחיקת עסקה', `למחוק את "${deal.name}" על כל הצוותים והרישומים שלה? הפעולה בלתי הפיכה.`, async () => {
+      // הקבצים שבתיקיית העבודה הם של המשתמש — הם לא נמחקים, ולכן אומרים את זה ואיפה הם
+      const folder = await fileStore.savedFolderOf(deal).catch(() => '');
+      const files = folder ? ` הקבצים שנשמרו בתיקיית העבודה, בתת-התיקייה "${folder}", יישארו שם.` : '';
+      return confirmModal('מחיקת עסקה', `למחוק את "${deal.name}" על כל הצוותים והרישומים שלה? הפעולה בלתי הפיכה.${files}`, async () => {
         await store.deleteDeal(dealId);
         if (state.dealId === dealId) {
           state.view = 'overview'; state.dealId = null;
@@ -1375,11 +1451,31 @@ async function onClick(e) {
     }
 
     case 'delete-role': {
-      const card = store.cache.rateCards.find((c) => c.id === target.dataset.cardId);
-      if (card.roles.length <= 1) return ui.toast('חייבת להישאר דרגה אחת לפחות', 'error');
-      card.roles = card.roles.filter((r) => r.id !== target.dataset.roleId);
-      await store.saveRateCard(card);
-      return render();
+      const { cardId, roleId } = target.dataset;
+      const cardOf = () => store.cache.rateCards.find((c) => c.id === cardId);
+      const at = cardOf()?.roles.findIndex((r) => r.id === roleId) ?? -1;
+      if (at < 0) return;
+      if (cardOf().roles.length <= 1) return ui.toast('חייבת להישאר דרגה אחת לפחות', 'error');
+      const removed = { ...cardOf().roles[at] };
+      const usage = store.roleUsage(cardId, roleId);
+      const remove = async () => {
+        await store.saveRateCard({ id: cardId, roles: cardOf().roles.filter((r) => r.id !== roleId) });
+        render();
+        // השורות שומרות את מזהה הדרגה, ולכן החזרה שלה מחברת אותן מחדש
+        ui.undoToast(`הדרגה "${removed.name}" נמחקה`, async () => {
+          const roles = [...(cardOf()?.roles || [])];
+          if (!roles.length || roles.some((r) => r.id === roleId)) return;
+          roles.splice(Math.min(at, roles.length), 0, removed);
+          await store.saveRateCard({ id: cardId, roles });
+          ui.toast('הדרגה הוחזרה');
+          render();
+        });
+      };
+      if (!usage.lines) return remove();
+      const where = `${usage.lines === 1 ? 'שורת תקציב אחת' : `${usage.lines} שורות תקציב`} ${usage.deals === 1 ? 'בעסקה אחת' : `ב-${usage.deals} עסקאות`}`;
+      return confirmModal('מחיקת דרגה',
+        `הדרגה "${removed.name}" (${fmtMoney(removed.rate)} לשעה) קובעת את התעריף של ${where}. בלי הדרגה התקציב והביצוע של השורות האלה יהיו ₪0, עד שתיבחר להן דרגה אחרת.`,
+        remove, 'מחק');
     }
 
     case 'backup':
@@ -1390,17 +1486,17 @@ async function onClick(e) {
         const name = await workFolder.connect();
         if (workFolder.getStatus().state === 'ready') ui.toast(`תיקיית העבודה "${name}" מחוברת — הנתונים נשמרים בה`);
       } catch (err) { if (err?.name !== 'AbortError') ui.toast(err.message || 'חיבור התיקייה נכשל', 'error'); }
-      return els.modal.open && document.getElementById('wf-panel') ? openBackupModal() : null;
+      return inBackupModal() ? openBackupModal() : null;
 
     case 'wf-grant':
       if (!(await workFolder.grant())) ui.toast('לא ניתנה גישה לתיקייה', 'error');
-      return els.modal.open && document.getElementById('wf-panel') ? openBackupModal() : null;
+      return inBackupModal() ? openBackupModal() : null;
 
     case 'wf-save': {
       await workFolder.check();
       const st = workFolder.getStatus();
       if (st.state === 'ready' && !st.dirty && !st.waiting) ui.toast('הנתונים שמורים בתיקיית העבודה');
-      return els.modal.open && document.getElementById('wf-panel') ? openBackupModal() : null;
+      return inBackupModal() ? openBackupModal() : null;
     }
 
     case 'wf-disconnect':
@@ -1416,7 +1512,7 @@ async function onClick(e) {
       return pickFile((file) => importBackup(file), '.json');
 
     case 'modal-close':
-      return closeModal();
+      return askCloseModal();
 
     default:
       break;
@@ -1475,7 +1571,11 @@ function applyTeamField(node) {
   else if (field === 'lead') team.lead = node.value;
   else if (field === 'tag') team.tag = cleanTag(node.value);
   else if (field === 'kind') team.kind = node.checked ? 'dd' : 'regular';
-  else if (field === 'overrunFactor') team.overrunFactor = node.value === '' ? null : num(node.value);
+  else if (field === 'overrunFactor') {
+    // באחוזים; ערך שנדחה לא נכנס לחישוב גם תוך כדי הקלדה (ההודעה — ביציאה מהשדה)
+    const { value, error } = readFactorPct(node.value);
+    if (!error) team.overrunFactor = value;
+  }
 
   return team;
 }
@@ -1491,16 +1591,10 @@ async function onChange(e) {
     else state.selectedTeams.delete(node.dataset.teamId);
     return render();
   }
-  if (node.dataset.pick === 'all') {
-    const snap = currentSnapshot();
-    state.selectedTeams = new Set(node.checked && snap ? snap.teams.map((t) => t.id) : []);
-    return render();
-  }
-
   // טופס פרטי העסקה — שמירה אוטומטית בכל שינוי שדה (כמו בגיליון התקציב),
   // עם רענון התגיות והסרגל בכותרת. כפתור "שמור שינויים" נשאר כגיבוי.
   if (node.form && node.form.id === 'deal-form') {
-    await saveDealForm(node.form, { silent: true });
+    await saveDealForm(node.form);
     return;
   }
 
@@ -1521,12 +1615,17 @@ async function onChange(e) {
     const current = round2(live.reduce((sum, r) => sum + num(r.hours), 0));
     const wanted = node.value === '' ? 0 : num(node.value);
     if (wanted + 0.001 < fromSources) {
-      ui.toast(`בשורה כבר מדווחות ${fmtHours(fromSources)} שעות מדוחות ומחשבונות — אי אפשר לרדת מתחתן כאן. מחק את המקור בטאב "דיווח ומעקב".`, 'error');
+      ui.toast(`בשורה כבר מדווחות ${fmtHours(fromSources)} שעות מדוחות ומחשבונות — אי אפשר לרדת מתחתן כאן. אפשר לתקן את הדיווח או למחוק את המקור בטאב "דיווחים".`, 'error');
       node.value = row?.actualHours ? String(row.actualHours) : '';
       return;
     }
-    await store.addManualDelta(lineId, round2(wanted - current), { first: current === 0 });
+    const added = await store.addManualDelta(lineId, round2(wanted - current), { first: current === 0, total: wanted });
     refreshLive();
+    // כשחלק מהסך הגיע מקובץ, אומרים ממה הוא מורכב ומה יקרה כשיגיע הדוח הבא
+    if (added && fromSources > 0) {
+      const byHand = round2(wanted - fromSources);
+      ui.toast(`הסך עודכן ל-${fmtHours(wanted)}: ${fmtHours(fromSources)} מדוחות ומחשבונות${byHand ? ` ועוד ${fmtHours(byHand)} בהזנה ידנית. דוח חדש לאותו חודש יחליף את ההזנה` : ''}.`);
+    }
     return;
   }
 
@@ -1556,19 +1655,29 @@ async function onChange(e) {
   if (node.dataset.pfield && node.dataset.personId) {
     const person = store.personById(node.dataset.personId);
     if (!person) return;
-    const value = node.dataset.pfield === 'active' ? node.checked : node.value;
-    await store.savePerson({ ...person, [node.dataset.pfield]: value });
+    let value = node.dataset.pfield === 'active' ? node.checked : node.value;
+    if (node.dataset.pfield === 'name') {
+      value = value.trim();
+      const taken = value ? store.findPersonByName(value) : null;
+      const problem = !value ? 'שם לא יכול להישאר ריק'
+        : taken && taken.id !== person.id ? `השם "${value}" כבר שייך ל"${taken.name}" בספרייה` : '';
+      if (problem) { node.value = person.name; return ui.toast(problem, 'error'); }
+    }
+    await store.savePerson({ id: person.id, [node.dataset.pfield]: value });
     markDirty();
     if (node.dataset.pfield === 'name' || node.dataset.pfield === 'active') render();
     return;
   }
 
-  if (node.dataset.pick === 'people-all') {
-    for (const box of document.querySelectorAll('[data-pick="person"]')) box.checked = node.checked;
-    return;
-  }
+  if (node.dataset.pick === 'people-all') return ui.pickAllPeople(node.checked);
+  if (node.dataset.pick === 'person') return ui.paintPeopleCount();
 
   if (node.dataset.field && node.dataset.teamId) {
+    if (node.dataset.field === 'overrunFactor') {
+      const { error } = readFactorPct(node.value);
+      if (error) { node.value = node.dataset.saved; ui.toast(error, 'error'); }
+      node.dataset.saved = node.value;
+    }
     const team = applyTeamField(node);
     if (!team) return;
     await store.saveTeam(team);
@@ -1610,30 +1719,45 @@ async function onChange(e) {
 
 }
 
-/** שומר את טופס פרטי העסקה. silent = שמירה אוטומטית תוך כדי עריכה (בלי לרנדר מחדש את הטופס) */
-async function saveDealForm(form, { silent = false } = {}) {
-  const f = Object.fromEntries(new FormData(form).entries());
-  const before = store.getDeal(state.dealId);
-  await store.saveDeal({
-    id: state.dealId,
-    name: f.name, client: f.client, code: f.code, dealType: f.dealType, status: f.status,
-    startDate: f.startDate, targetDate: f.targetDate, notes: f.notes,
-    feeModel: f.feeModel, agreedFee: num(f.agreedFee), overrunFactor: num(f.overrunFactor),
-    rateCardId: f.rateCardId, progressPct: num(f.progressPct),
-  });
+const formValues = (form) => Object.fromEntries(new FormData(form).entries());
+/** הערכים השמורים של טופס פתוח — מולם נקבע מה נערך בו */
+const savedForm = new WeakMap();
+
+/**
+ * שומר את טופס פרטי העסקה — רק את השדות שנערכו בו. הטופס יכול להישאר פתוח זמן רב, ושמירה של כולו
+ * הייתה מחזירה ערכים ישנים על שינוי שנעשה בינתיים בחלון אחר.
+ * @returns {boolean} false כשערך נדחה (השדה חזר לערך השמור, עם הודעה)
+ */
+async function saveDealForm(form) {
+  const base = savedForm.get(form) || {};
+  const patch = {};
+  let ok = true;
+  const reject = (name, text) => { form.elements[name].value = base[name] ?? ''; ok = false; ui.toast(text, 'error'); };
+  for (const [name, value] of Object.entries(formValues(form))) {
+    if (value === base[name]) continue;
+    if (name === 'name') {
+      if (value.trim()) patch.name = value.trim(); else reject(name, 'שם העסקה לא יכול להישאר ריק');
+    } else if (name === 'overrunFactor') {
+      const read = readFactorPct(value);
+      if (read.value === null) reject(name, read.error || 'מקדם החריגה לא יכול להישאר ריק. בלי תוספת — 0');
+      else patch.overrunFactor = read.value;
+    } else patch[name] = name === 'agreedFee' || name === 'progressPct' ? num(value) : value;
+  }
+  savedForm.set(form, formValues(form));
+  if (!Object.keys(patch).length) return ok;
+  const deal = await store.saveDeal({ id: state.dealId, ...patch });
   // החלפת תעריפון משנה את כל הגיליון — שם חובה רינדור מלא
-  if (silent && before && before.rateCardId === f.rateCardId) refreshDealHeader();
-  else render();
+  if (patch.rateCardId) { render(); focusAfterRender('#deal-form [name="rateCardId"]'); return ok; }
+  if ('progressPct' in patch) form.elements.progressPct.value = String(deal.progressPct);
+  ui.paintFeeField(form, deal);
+  refreshDealHeader();
+  return ok;
 }
 
 async function onSubmit(e) {
-  const form = e.target;
-  if (form.id === 'deal-form') {
-    e.preventDefault();
-    await saveDealForm(form);
-    ui.toast('העסקה עודכנה');
-    return;
-  }
+  // כל שמירה עוברת דרך store. טופס שנשלח לדפדפן היה טוען את הדף מחדש
+  e.preventDefault();
+  if (e.target.id === 'deal-form' && await saveDealForm(e.target)) ui.toast('העסקה עודכנה');
 }
 
 /* ============================================================
@@ -1641,7 +1765,7 @@ async function onSubmit(e) {
    ============================================================ */
 
 function openDealModal() {
-  const body = ui.renderDealForm(null, store.cache.rateCards);
+  const body = ui.renderDealForm(store.cache.rateCards);
   const presets = body.querySelector('#team-presets');
   for (const name of DEFAULT_TEAM_NAMES) {
     presets.append(ui.el('label', { class: 'inline-check' }, [
@@ -1650,24 +1774,29 @@ function openDealModal() {
     ]));
   }
 
+  // הסכום המוסכם מוצג לפי המודל שנבחר (תקרה / סכום מלא / סכום חודשי)
+  const paintFee = () => { const f = formValues(body); ui.paintFeeField(body, { ...f, agreedFee: num(f.agreedFee) }); };
+  body.addEventListener('input', paintFee);
+  body.addEventListener('change', paintFee);
+
   const save = btn('צור עסקה', { primary: true, iconName: 'check' });
   save.addEventListener('click', async () => {
-    const form = body;
-    const f = Object.fromEntries(new FormData(form).entries());
-    if (!String(f.name || '').trim()) return ui.toast('שם עסקה הוא שדה חובה', 'error');
+    const f = formValues(body);
+    const factor = readFactorPct(f.overrunFactor);
+    if (!f.name.trim()) return ui.toast('שם עסקה הוא שדה חובה', 'error');
+    if (factor.error) return ui.toast(factor.error, 'error');
     const teamNames = [...presets.querySelectorAll('input:checked')].map((i) => i.value);
+    save.disabled = true;   // לחיצה כפולה או Enter כפול לא יוצרים שתי עסקאות
     const deal = await store.createDeal({
-      name: f.name, client: f.client, code: f.code, dealType: f.dealType, startDate: f.startDate,
-      feeModel: f.feeModel, agreedFee: num(f.agreedFee),
-      overrunFactor: num(f.overrunFactor), rateCardId: f.rateCardId,
+      name: f.name.trim(), client: f.client, code: f.code, dealType: f.dealType, startDate: f.startDate, targetDate: f.targetDate,
+      feeModel: f.feeModel, agreedFee: f.feeModel === 'hourly' ? 0 : num(f.agreedFee),
+      overrunFactor: factor.value ?? 0, rateCardId: f.rateCardId,
     }, teamNames);
     closeModal();
     ui.toast('העסקה נוצרה');
     goDeal(deal.id, 'budget');
   });
-  const cancel = btn('ביטול');
-  cancel.addEventListener('click', closeModal);
-  openModal({ title: 'עסקה חדשה', body, actions: [save, cancel] });
+  openModal({ title: 'עסקה חדשה', body, actions: [save, cancelBtn()], form: true });
 }
 
 function openTeamModal() {
@@ -1682,14 +1811,13 @@ function openTeamModal() {
   save.addEventListener('click', async () => {
     const name = input.value.trim();
     if (!name) return ui.toast('נדרש שם צוות', 'error');
+    save.disabled = true;
     await store.addTeam(state.dealId, name);
     closeModal();
     ui.toast('הצוות נוסף');
     render();
   });
-  const cancel = btn('ביטול');
-  cancel.addEventListener('click', closeModal);
-  openModal({ title: 'צוות חדש', body, actions: [save, cancel] });
+  openModal({ title: 'צוות חדש', body, actions: [save, cancelBtn()], form: true });
 }
 
 function openProgressModal(record) {
@@ -1703,21 +1831,23 @@ function openProgressModal(record) {
     if (!hours) return ui.toast('נדרשות שעות (אפשר גם שליליות לתיקון)', 'error');
     const [teamId = '', lineId = ''] = String(f.target || '').split('|');
     const line = lineId ? store.findLine(lineId) : null;
+    // השם שבדוח נשאר עם הדיווח; הזנה ידנית שהועברה לשורה אחרת מקבלת את השם של השורה
+    const own = record && (record.source !== 'manual' || record.lineId === lineId) ? record.person : '';
     const patch = {
       id: record?.id,
       dealId: state.dealId, teamId, lineId,
-      roleId: line?.line.roleId || '', person: store.personNameOf(line?.line.personId) || record?.person || '',
+      roleId: line?.line.roleId || '', person: own || store.personNameOf(line?.line.personId) || record?.person || '',
       date: f.date, hours, note: f.note, source: record?.source || 'manual',
       fileName: record?.fileName || '', batchId: record?.batchId || '',
     };
-    if (record) await store.updateProgress(patch); else await store.addProgress(patch);
+    save.disabled = true;
+    // דיווח ידני חדש נוסף על מה שכבר מוצג (כולל דוח שהגיע לפניו); דוח שיגיע אחריו לאותו חודש יחליף אותו
+    if (record) await store.updateProgress(patch); else await store.addProgress({ ...patch, onTop: true });
     closeModal();
     ui.toast(record ? 'העדכון נשמר' : 'העדכון נוסף');
     render();
   });
-  const cancel = btn('ביטול');
-  cancel.addEventListener('click', closeModal);
-  openModal({ title: record ? 'עריכת עדכון ביצוע' : 'עדכון ביצוע', body, actions: [save, cancel] });
+  openModal({ title: record ? 'עריכת עדכון ביצוע' : 'עדכון ביצוע', body, actions: [save, cancelBtn()], form: true });
 }
 
 /** פריסת צוות לשורות לפי אנשים — לתמחור לפי אדם במקום לפי דרג */
@@ -1737,14 +1867,13 @@ function openSplitModal(teamId) {
       }))
       .filter((r) => r.personId);
     if (!rows.length) return ui.toast('לא נבחרו אנשי צוות', 'error');
+    save.disabled = true;
     const n = await store.splitTeamByPeople(teamId, rows);
     closeModal();
     ui.toast(`${n} שורות נוספו לצוות`);
     render();
   });
-  const cancel = btn('ביטול');
-  cancel.addEventListener('click', closeModal);
-  openModal({ title: `פריסה לפי אנשי צוות · ${team.name}`, body, actions: [save, cancel], wide: true });
+  openModal({ title: `פריסה לפי אנשי צוות · ${team.name}`, body, actions: [save, cancelBtn()], wide: true, form: true, enter: false });
 }
 
 async function openAttachment(fileId) {
@@ -1756,8 +1885,10 @@ async function openAttachment(fileId) {
    בחירת קובץ
    ============================================================ */
 
+const TABLE_FILES = '.xlsx,.xlsm,.csv,.tsv,.txt';
+const REPORT_FILES = `${TABLE_FILES},.pdf`;   // רק בדוחות שעות ובחשבונות יש קריאה מ-PDF
 let filePickCallback = null;
-function pickFile(cb, accept = '.xlsx,.xlsm,.csv,.tsv,.txt,.pdf') {
+function pickFile(cb, accept = REPORT_FILES) {
   filePickCallback = cb;
   els.fileInput.value = '';
   els.fileInput.accept = accept;
@@ -1777,6 +1908,7 @@ async function readAnyTable(file) {
 function onImportChange(node) {
   if (!importCtx) return;
   const kind = node.dataset.imp;
+  markImportTouched();
 
   // ---- דוח מצרפי: הגדרות משותפות ושיוך תיק→עסקה ----
   if (importCtx.mode === 'multi') return onMultiImportChange(node, kind);
@@ -1848,29 +1980,31 @@ function openNewMemberModal(key) {
   });
   const save = btn('צור ושייך', { primary: true, iconName: 'check' });
   save.addEventListener('click', async () => {
-    const f = Object.fromEntries(new FormData(body).entries());
+    const f = formValues(body);
     const name = String(f.person || '').trim();
     if (!name) return ui.toast('נדרש שם', 'error');
+    save.disabled = true;
     const created = await store.addTeamMember(f.teamId, {
       person: name, roleId: f.roleId, rate: f.rate, estHours: f.estHours,
     });
+    save.disabled = false;
     if (!created) return ui.toast('יצירת איש הצוות נכשלה', 'error');
+    rebuildSnapshots();   // השורה החדשה צריכה להופיע ברשימת השורות של מסך הייבוא
     const list = [...(importCtx.peopleAlloc[key] || [])].filter((sp) => sp.lineId);
     list.push({ teamId: created.teamId, lineId: created.lineId, pct: list.length ? round2(100 / (list.length + 1)) : 100 });
     importCtx.peopleAlloc[key] = balanceSplits(list, list.length - 1);
+    markImportTouched();
     ui.toast(`${name} נוסף כאיש צוות`);
     renderProgressImportModal();
   });
-  const cancel = btn('חזרה');
-  cancel.addEventListener('click', () => renderProgressImportModal());
-  openModal({ title: `איש צוות חדש · ${person.name}`, body, actions: [save, cancel] });
+  openModal({ title: `איש צוות חדש · ${person.name}`, body, actions: [save, cancelBtn('חזרה')], form: true, back: renderProgressImportModal });
 }
 
 /** תיקון אלוקציה בדיעבד: חלוקה מחדש של שעות שכבר דווחו */
 function openAllocationModal(key) {
   const snap = currentSnapshot();
   if (!snap) return;
-  const person = store.allocationBreakdown(state.dealId).find((p) => p.key === key);
+  const person = store.allocationBreakdown(state.dealId, snap).find((p) => p.key === key);
   if (!person) return;
   const stored = store.allocationsOf(state.dealId)[key] || [];
   const splits = stored.length ? stored : person.splits.map((sp) => ({ teamId: sp.teamId, lineId: sp.lineId, pct: sp.pct }));
@@ -1890,18 +2024,20 @@ function openAllocationModal(key) {
     });
     const clean = normalizeSplits(list);
     if (!clean.length) return ui.toast('בחר לפחות שורת תקציב אחת עם אחוז', 'error');
-    const total = splitsTotal(clean);
-    if (Math.abs(total - 100) > 0.01) return ui.toast(`סכום האחוזים הוא ${total}% — צריך 100%`, 'error');
+    if (!isFullSplit(clean)) return ui.toast(`סכום האחוזים הוא ${splitsTotal(clean)}% — צריך 100%`, 'error');
+    save.disabled = true;
+    const before = store.snapshotOf(state.dealId).actualHours;
     const res = await store.reallocatePerson({ dealId: state.dealId, key, splits: clean, scope });
+    const after = store.snapshotOf(state.dealId).actualHours;
     closeModal();
-    ui.toast(res.groups
-      ? `${person.name}: ${res.hours} שעות חולקו מחדש ב-${res.groups} דיווחים`
-      : 'לא נמצאו דיווחים בהיקף שנבחר');
+    ui.toast([
+      res.groups ? `${person.name}: ${fmtHours(res.hours)} שעות חולקו מחדש ב-${res.groups} דיווחים` : 'לא היה מה להעביר בהיקף שנבחר',
+      // הדיווחים עברו לשורה שיש בה הזנה ידנית (או עזבו כזו), והקובץ מחליף אותה — הסך זז, ואומרים את זה
+      after !== before ? `סך השעות בעסקה השתנה מ-${fmtHours(before)} ל-${fmtHours(after)}, כי דוח מחליף הזנה ידנית באותה שורה` : '',
+    ].filter(Boolean).join('. '));
     render();
   });
-  const cancel = btn('ביטול');
-  cancel.addEventListener('click', closeModal);
-  openModal({ title: `אלוקציה · ${person.name}`, body, actions: [save, cancel], wide: true });
+  openModal({ title: `חלוקה בין צוותים · ${person.name}`, body, actions: [save, cancelBtn()], wide: true, form: true, enter: false });
 }
 
 /* ============================================================
@@ -1988,7 +2124,7 @@ function rebuildParts() {
       how = hit?.how || '';
     }
     if (target && target !== 'skip' && !store.getDeal(target)) { target = ''; how = ''; }
-    return { key: g.key, label: g.label, rows: g.rows, hours: g.hours, target, how, ctx: old?.ctx || null, stats: null };
+    return { key: g.key, label: g.label, rows: g.rows, hours: g.hours, target, how, ctx: old?.ctx || null, stats: old?.done ? old.stats : null, done: old?.done || false };
   });
   for (const part of m.parts) preparePart(part);
 }
@@ -1996,6 +2132,7 @@ function rebuildParts() {
 /** בונה לחלק הקשר ייבוא משלו מול העסקה שנבחרה לו, ומשייך בו את האנשים */
 function preparePart(part, { autoAssign = false } = {}) {
   const m = importCtx;
+  if (part.done) return;   // כבר נקלט — ההקשר שלו נשאר כפי שנשמר
   if (!part.target || part.target === 'skip') { part.ctx = null; part.stats = null; return; }
   const same = part.ctx && part.ctx.dealId === part.target;
   part.ctx = {
@@ -2015,12 +2152,12 @@ function preparePart(part, { autoAssign = false } = {}) {
 
 function refreshPartStats(part) {
   if (!part.ctx) { part.stats = null; return; }
+  if (part.done) return;
   const m = part.ctx.parent;
   Object.assign(part.ctx, { cumulative: m.cumulative, sourceKind: m.sourceKind, overlap: m.overlap });
   withPart(part, () => {
     const res = progressPreview();
-    let list = res.records.filter((r) => r.lineId || r.teamId);
-    if (!m.cumulative && m.overlap === 'skip') list = list.filter((r) => !r.duplicate);
+    const { list, replaces } = importPlan();
     const people = importCtx.people || [];
     part.stats = {
       people: people.length,
@@ -2028,6 +2165,9 @@ function refreshPartStats(part) {
       records: list.length,
       hours: round2(list.reduce((sum, r) => sum + num(r.hours), 0)),
       duplicates: res.duplicates || 0,
+      replaced: replaces.length,
+      dateOrder: res.dateOrder,
+      warnings: ui.importWarnings(res),
       noTeams: !(impSnap()?.teams.length),
     };
   });
@@ -2078,9 +2218,10 @@ function openMatterDealModal(part) {
   const body = ui.renderMatterDealForm({ label: part.label, name: guess.name, code: guess.code });
   const save = btn('הקם ושייך', { primary: true, iconName: 'check' });
   save.addEventListener('click', async () => {
-    const f = Object.fromEntries(new FormData(body).entries());
+    const f = formValues(body);
     const name = String(f.name || '').trim();
     if (!name) return ui.toast('נדרש שם לעסקה', 'error');
+    save.disabled = true;
     const deal = await store.createDeal({ name, code: String(f.code || '').trim(), client: String(f.client || '').trim() });
     rebuildSnapshots();
     part.target = deal.id;
@@ -2090,9 +2231,7 @@ function openMatterDealModal(part) {
     renderMultiImportModal();
     render();
   });
-  const cancel = btn('חזרה');
-  cancel.addEventListener('click', () => renderMultiImportModal());
-  openModal({ title: `עסקה חדשה · ${part.label}`, body, actions: [save, cancel] });
+  openModal({ title: `עסקה חדשה · ${part.label}`, body, actions: [save, cancelBtn('חזרה')], form: true, back: renderMultiImportModal });
 }
 
 /** פותח את מסך שיוך האנשים של תיק אחד מתוך הדוח המצרפי */
@@ -2130,10 +2269,13 @@ function renderMultiImportModal() {
     sheets: m.sheets, sheetIndex: m.sheetIndex, header, mapping: m.mapping,
     matterMode: m.matterMode, splitMode: m.splitMode, parts: m.parts, unassigned: m.unassigned,
     deals: store.cache.deals, cumulative: m.cumulative, sourceKind: m.sourceKind, overlap: m.overlap,
-    notice: m.notice || '',
+    message: m.notice || '',
   });
-  const ready = m.parts.filter((p) => p.ctx && p.stats?.records);
-  const save = btn(ready.length ? `קלוט ל-${ready.length} עסקאות` : 'קלוט', { primary: true, iconName: 'check' });
+  const ready = m.parts.filter((p) => p.ctx && !p.done && p.stats?.records);
+  const deals = new Set(ready.map((p) => p.target)).size;
+  const save = btn(deals ? `קלוט ל${deals === 1 ? 'עסקה אחת' : `-${deals} עסקאות`}` : 'קלוט', { primary: true, iconName: 'check' });
+  const block = multiBlocker(m, ready);
+  if (block) save.disabled = true;
   save.addEventListener('click', async () => {
     if (!ready.length) return ui.toast('אין תיק עם שורות לקליטה — שייך תיקים לעסקאות', 'error');
     // קליטה חלקית דורשת לחיצה שנייה — כדי שתיק או אדם שלא שויכו לא ייעלמו בשקט
@@ -2145,32 +2287,46 @@ function renderMultiImportModal() {
     }
     const remember = els.modalBody.querySelector('[data-imp="rememberPeople"]')?.checked ?? true;
     save.disabled = true;
-    let added = 0, orphans = 0, dupes = 0, fallback = '';
-    try {
-      for (const part of ready) {
+    let added = 0, orphans = 0, dupes = 0, replaced = 0;
+    const notes = new Set();
+    const failed = [];
+    for (const part of ready) {
+      // כל תיק נקלט בפני עצמו: תקלה באחד לא עוצרת את האחרים, ומה שנקלט לא נקלט שוב בניסיון חוזר
+      try {
         refreshPartStats(part);
         importCtx = part.ctx;
         part.ctx.saveFile = await matterFile(m, part);
         const res = await commitProgressImport({ remember });
-        added += res.added; orphans += res.orphans; dupes += res.skippedDupes;
-        if (res.fallbackReason) fallback = res.fallbackReason;
-      }
-    } finally { importCtx = m; }
+        part.done = true;
+        added += res.added; orphans += res.orphans; dupes += res.skippedDupes; replaced += res.replaced;
+        res.notes.forEach((n) => notes.add(n));
+      } catch (err) {
+        console.error('קליטת תיק נכשלה', part.label, err);
+        failed.push({ label: part.label, reason: err?.message || String(err) });
+      } finally { importCtx = m; }
+    }
     // שיוך תיק→עסקה נזכר: בדוח הבא אותו שם תיק יזוהה לבד
     const map = { ...(store.getSetting('matterMap', {}) || {}) };
     for (const part of m.parts) if (part.ctx) map[part.key] = part.target;
-    await store.setSetting('matterMap', map);
+    await store.setSetting('matterMap', map).catch((err) => console.error('שיוך התיקים לא נשמר', err));
+    if (failed.length) {
+      const ok = ready.length - failed.length;
+      m.notice = `${ok ? (ok === 1 ? 'תיק אחד נקלט. ' : `${ok} תיקים נקלטו. `) : ''}לא נקלטו: ${failed.map((x) => `"${x.label}"`).join(', ')} (${failed[0].reason}). אפשר לנסות שוב — מה שכבר נקלט לא ייקלט פעם שנייה.`;
+      render();
+      return renderMultiImportModal();
+    }
     closeModal();
     const extra = [
       orphans ? `${orphans} ללא שיוך` : '',
       dupes ? `${dupes} כפילויות דולגו` : '',
+      replaced ? `${replaced} דיווחים קודמים הוחלפו` : '',
       m.unassigned.rows ? `${m.unassigned.rows} שורות בלי תיק לא נקלטו` : '',
-      fallback ? `קבצי הדוח: ${fallback}` : '',
+      ...notes,
     ].filter(Boolean).join(' · ');
-    ui.toast(`${added} עדכונים נקלטו ל-${ready.length} עסקאות${extra ? ` · ${extra}` : ''}`);
+    ui.toast(`${added} עדכונים נקלטו ל${deals === 1 ? 'עסקה אחת' : `-${deals} עסקאות`}${extra ? ` · ${extra}` : ''}`);
     render();
   });
-  const actions = [save];
+  const actions = [block, save].filter(Boolean);
   if (state.view === 'deal' && currentSnapshot()) {
     const single = btn('זה דוח של עסקה אחת');
     single.title = `קליטת כל הדוח ל"${currentSnapshot().deal.name}"`;
@@ -2180,10 +2336,23 @@ function renderMultiImportModal() {
     });
     actions.push(single);
   }
-  const cancel = btn('ביטול');
-  cancel.addEventListener('click', closeModal);
-  actions.push(cancel);
+  actions.push(cancelBtn());
   openModal({ title: `${m.parts.length > 1 ? 'ייבוא דוח מצרפי' : 'ייבוא דוח'} · ${m.file.name}`, body, actions, wide: true });
+}
+
+/** מה מונע את קליטת הדוח המצרפי — מוצג ליד הכפתור. ready — התיקים שיש בהם מה לקלוט */
+function multiBlocker(m, ready) {
+  if (!ready.length && m.parts.some((p) => p.stats?.duplicates)) {
+    return blockNote('כל השורות שבדוח כבר דווחו, ולכן אין מה לקלוט. דוח מתוקן לאותה תקופה? בחר "החלף" בשדה "שורות שכבר דווחו בעבר".');
+  }
+  if (!m.cumulative) return null;
+  // דוח מצטבר נרשם כהפרש מול מה שכבר דווח בעסקה, ולכן שני תיקים לאותה עסקה היו מקזזים זה את זה
+  const count = new Map();
+  for (const p of m.parts) if (p.ctx) count.set(p.target, (count.get(p.target) || 0) + 1);
+  const twice = [...count].filter(([, n]) => n > 1).map(([id]) => `"${store.getDeal(id)?.name || ''}"`);
+  return twice.length
+    ? blockNote(`בדוח מצטבר אפשר לקלוט תיק אחד לכל עסקה, וכאן כמה תיקים משויכים ל${twice.join(', ')}. אפשר לבחור "דלג" באחד מהם, או לקלוט אותו בנפרד כ"שעות לתקופה".`)
+    : null;
 }
 
 /**
@@ -2207,38 +2376,33 @@ function balanceSplits(list, fixed = -1) {
 /** האלוקציה של אדם במסך הייבוא, אחרי שינוי — מרכז אחד לעדכון ורינדור */
 function setImportAlloc(key, list, fixed = -1) {
   importCtx.peopleAlloc[key] = balanceSplits(list, fixed);
+  markImportTouched();
   renderProgressImportModal();
 }
 
 /** מזהה את האנשים בדוח ובונה לכל אחד אלוקציה לשורות התקציב (לפי מה שנשמר, שם, דרגה או תעריף) */
 function syncProgressPeople() {
-  const { mapping } = importCtx;
-  const rows = impRows();
-  importCtx.people = collectPeople(rows, mapping);
-
-  const snap = impSnap();
+  importCtx.people = collectPeople(impRows(), importCtx.mapping);
+  // הזהות נקבעת לפי ספריית האנשים (כולל כתיבים נוספים) — כמו בחישוב השעות
+  const keyOf = store.personKeyer();
   const memory = store.getPeopleMemory();
   const rememberedAlloc = store.peopleAllocFor(impDealId());   // key → [{teamId, roleName, pct}]
   const dealAlloc = store.allocationsOf(impDealId());          // key → [{teamId, lineId, pct}]
   const norm = (v) => String(v || '').trim().toLowerCase();
 
-  const lines = [];
-  for (const t of snap.teams) for (const l of t.lines) {
-    lines.push({ teamId: t.id, lineId: l.id, roleId: l.roleId, person: l.personName, roleName: l.roleName, rate: num(l.rate) });
-  }
+  const lines = impSnap().teams.flatMap((t) => t.lines.map((l) => ({
+    teamId: t.id, lineId: l.id, roleId: l.roleId, roleName: l.roleName, rate: num(l.rate), person: l.personName, key: keyOf(l.personName),
+  })));
   const validLine = new Set(lines.map((l) => l.lineId));
-
-  // מועמדים לזיהוי מקורב: אנשים שיש להם שורת תקציב, ואנשים שכבר מוכרים מהזיכרון
-  const lineKeys = new Map();          // personKey → שורה
-  for (const l of lines) { const k = personKey(l.person); if (k && !lineKeys.has(k)) lineKeys.set(k, l); }
-  const memoryKeys = Object.keys(memory);
+  const lineKeys = new Map();          // מפתח אדם → השורה שעל שמו
+  for (const l of lines) if (l.key && !lineKeys.has(l.key)) lineKeys.set(l.key, l);
 
   /** השורה המתאימה לאדם בתוך צוות מסוים: לפי שמו, לפי הדרגה, ואז לפי התעריף שבדוח */
-  const lineInTeam = (teamId, p, roleName) => {
+  const lineInTeam = (teamId, p, me, roleName) => {
     const pool = lines.filter((l) => l.teamId === teamId);
     if (!pool.length) return null;
-    const hitKey = fuzzyPersonMatch(p.key, pool.map((l) => personKey(l.person)).filter(Boolean))?.key || '';
-    const byPerson = hitKey ? pool.find((l) => personKey(l.person) === hitKey) : null;
+    const hitKey = fuzzyPersonMatch(me, pool.map((l) => l.key).filter(Boolean))?.key || '';
+    const byPerson = hitKey ? pool.find((l) => l.key === hitKey) : null;
     const want = roleName || p.roleHint || '';
     const byRole = want ? pool.find((l) => norm(l.roleName) === norm(want)) : null;
     let byRate = null;
@@ -2252,10 +2416,15 @@ function syncProgressPeople() {
   const next = {};
   const matches = {};
   for (const p of importCtx.people) {
-    if ((importCtx.peopleAlloc[p.key] || []).length) { next[p.key] = importCtx.peopleAlloc[p.key]; continue; }
+    if ((importCtx.peopleAlloc[p.key] || []).length) {
+      next[p.key] = importCtx.peopleAlloc[p.key];
+      matches[p.key] = importCtx.peopleMatch?.[p.key] || '';
+      continue;
+    }
+    const me = keyOf(p.name);
 
     // 0) אלוקציה שכבר נקבעה בעסקה הזו (כולל תיקון בדיעבד) — היא הקובעת
-    const ownKey = fuzzyPersonMatch(p.key, Object.keys(dealAlloc))?.key || '';
+    const ownKey = fuzzyPersonMatch(me, Object.keys(dealAlloc))?.key || '';
     const own = normalizeSplits((dealAlloc[ownKey] || []).filter((sp) => validLine.has(sp.lineId)));
     if (own.length) {
       next[p.key] = own;
@@ -2264,12 +2433,11 @@ function syncProgressPeople() {
     }
 
     // 1) אלוקציה זכורה בין כמה צוותים (מייבוא קודם או מעסקה אחרת)
-    const memHit = fuzzyPersonMatch(p.key, memoryKeys);
-    const memKey = memHit?.key || (memory[p.legacyKey] ? p.legacyKey : (memory[p.key] ? p.key : ''));
-    const remembered = rememberedAlloc[memKey] || rememberedAlloc[p.key] || [];
+    const memKey = fuzzyPersonMatch(me, Object.keys(memory))?.key || '';
+    const remembered = rememberedAlloc[memKey] || [];
     if (remembered.length > 1) {
       const resolved = normalizeSplits(remembered.map((r) => {
-        const line = lineInTeam(r.teamId, p, r.roleName);
+        const line = lineInTeam(r.teamId, p, me, r.roleName);
         return line ? { teamId: r.teamId, lineId: line.lineId, roleId: line.roleId, pct: r.pct } : null;
       }).filter(Boolean));
       if (resolved.length) {
@@ -2280,19 +2448,19 @@ function syncProgressPeople() {
     }
 
     // 2) שורה שנושאת את שמו — כולל וריאציות כתיב ("עו"ד דנה כהן" / "כהן, דנה" / "ד. כהן")
-    const byName = fuzzyPersonMatch(p.key, [...lineKeys.keys()]);
+    const byName = lineKeys.get(fuzzyPersonMatch(me, [...lineKeys.keys()])?.key) || null;
     // 3) הצוות הזכור, ובתוכו הדרגה שנרשמה לו או הדרגה/התעריף שבדוח
     const teamId = remembered[0]?.teamId || '';
     const roleName = memory[memKey]?.roleName || '';
-    const inTeam = teamId ? lineInTeam(teamId, p, roleName) : null;
+    const hit = byName || (teamId ? lineInTeam(teamId, p, me, roleName) : null);
 
-    const hit = (byName ? lineKeys.get(byName.key) : null) || inTeam || null;
     next[p.key] = hit ? [{ teamId: hit.teamId, lineId: hit.lineId, roleId: hit.roleId, pct: 100 }] : [];
-    if (hit) {
-      matches[p.key] = byName && !byName.exact
-        ? `זוהה כ"${lineKeys.get(byName.key).person}"`
-        : byName ? ''
-          : `לפי ${roleName || p.roleHint ? 'הדרגה' : 'התעריף'} והצוות הזכור`;
+    if (byName) matches[p.key] = personKey(byName.person) === p.key ? '' : `זוהה כ"${byName.person}"`;
+    else if (hit) matches[p.key] = `לפי ${roleName || p.roleHint ? 'הדרגה' : 'התעריף'} והצוות הזכור`;
+    else {
+      // כתיב שמתאים לכמה אנשים לא מנוחש
+      const maybe = personCandidates(me, [...lineKeys.keys()]).map((k) => lineKeys.get(k).person);
+      matches[p.key] = maybe.length > 1 ? `מתאים לכמה אנשים: ${maybe.join(' · ')} — יש לבחור` : '';
     }
   }
   importCtx.peopleAlloc = next;
@@ -2306,11 +2474,12 @@ function assignPeopleToTeam(teamId, { onlyMissing = false } = {}) {
   const team = impSnap()?.teams.find((t) => t.id === teamId);
   if (!team) return;
   const norm = (v) => String(v || '').trim().toLowerCase();
-  const keys = team.lines.map((l) => personKey(l.personName)).filter(Boolean);
+  const keyOf = store.personKeyer();
+  const keys = team.lines.map((l) => keyOf(l.personName)).filter(Boolean);
   for (const p of importCtx.people || []) {
     if (onlyMissing && (importCtx.peopleAlloc[p.key] || []).length) continue;
-    const hitKey = fuzzyPersonMatch(p.key, keys)?.key || '';
-    const byPerson = hitKey ? team.lines.find((l) => personKey(l.personName) === hitKey) : null;
+    const hitKey = fuzzyPersonMatch(keyOf(p.name), keys)?.key || '';
+    const byPerson = hitKey ? team.lines.find((l) => keyOf(l.personName) === hitKey) : null;
     const byRole = p.roleHint ? team.lines.find((l) => norm(l.roleName) === norm(p.roleHint)) : null;
     // אין דרגה בדוח? התעריף מזהה אותה. תעריף שלא קיים בתעריפון → הדרגה הקרובה ביותר.
     const rated = p.rateHint > 0 ? team.lines.filter((l) => num(l.rate) > 0) : [];
@@ -2322,35 +2491,58 @@ function assignPeopleToTeam(teamId, { onlyMissing = false } = {}) {
   }
 }
 
+/** דיווחי העסקה שמולם נבדק הקובץ — בלי מה שכבר נקלט מאותו דוח מצרפי (שני תיקים יכולים להיקלט לאותה עסקה) */
+function priorProgress() {
+  const own = new Set((importCtx.parent?.parts || []).map((p) => p.ctx?.batchId).filter(Boolean));
+  return store.progressOf(impDealId()).filter((p) => !own.has(p.batchId));
+}
+
 function progressPreview() {
   const { mapping, cumulative, peopleAlloc, file } = importCtx;
-  const rows = impRows();
-  const sourceKind = importCtx.sourceKind || 'import';
-  const dealProgress = store.progressOf(impDealId());
-  // דוח מצטבר: ההפרש נמדד מול מה שכבר דווח לאותו אדם באותה שורה (לא מול סך השורה)
-  const currentFor = (lineId, person) => {
-    const key = personKey(person);
-    return round2(dealProgress.filter((p) => p.lineId === lineId && personKey(p.person) === key)
-      .reduce((s, p) => s + num(p.hours), 0));
+  const source = importCtx.sourceKind || 'import';
+  const who = store.personKeyer();
+  // דוח מצטבר: ההפרש נמדד מול מה שנספר לאותו אדם באותה שורה מקבצים קודמים. הזנה ידנית אינה
+  // חלק מהבסיס — הדוח מחליף אותה
+  const live = cumulative ? store.snapshotOf(impDealId()).execution.filter((r) => !r.superseded) : [];
+  const onLine = (lineId, person, manual) => {
+    const recs = live.filter((r) => r.lineId === lineId && (r.source === 'manual') === manual);
+    const hit = fuzzyPersonMatch(who(person), recs.map((r) => who(r.person)))?.key;
+    return recs.filter((r) => who(r.person) === hit || (manual && !r.person));
   };
+  const sumOf = (recs) => round2(recs.reduce((s, r) => s + num(r.hours), 0));
   // אלוקציה: אותו אדם יכול להתחלק בין כמה שורות תקציב, ולכן מוחזר מערך יעדים
   const resolve = (person) => (peopleAlloc[personKey(person)] || []).map((sp) => ({
     teamId: sp.teamId, lineId: sp.lineId,
     roleId: store.findLine(sp.lineId)?.line.roleId || sp.roleId || '',
     pct: sp.pct,
   }));
-  const res = rowsToProgress(rows, mapping, {
-    dealId: impDealId(), resolve, cumulative, currentFor, source: sourceKind,
-    // חשבון בא להחליף את דוח השעות של אותה תקופה — הוא כפילות רק של חשבון קודם
-    existing: sourceKind === 'invoice' ? dealProgress.filter((p) => p.source === 'invoice') : dealProgress.filter((p) => p.source !== 'invoice'),
+  const res = rowsToProgress(impRows(), mapping, {
+    dealId: impDealId(), resolve, cumulative, source, who,
+    currentFor: (lineId, person) => sumOf(onLine(lineId, person, false)),
+    manualFor: (lineId, person) => sumOf(onLine(lineId, person, true)),
+    // כפילות היא מסמך מאותו סוג. בין הסוגים אין כפילות אלא החלפה: דוח מחליף הזנה ידנית, וחשבון מחליף דוח
+    existing: priorProgress().filter((p) => p.source === source),
+    // סדר יום/חודש נקבע לפי הקובץ כולו, גם כשנקלט ממנו תיק אחד
+    orderRows: importCtx.sheets[importCtx.sheetIndex].rows,
     fileName: file.name, batchId: importCtx.batchId || (importCtx.batchId = uid('bat')),
   });
   importCtx.records = res.records;
-  importCtx.dateRange = res.dateRange;
-  importCtx.billPeriods = res.billPeriods || [];
   return res;
 }
 
+/** מה ייקלט מהתצוגה המקדימה, מה ידולג, ואילו דיווחים קודמים יוחלפו */
+function importPlan() {
+  const { records = [], cumulative, overlap = 'skip' } = importCtx;
+  const assigned = records.filter((r) => r.lineId || r.teamId);
+  const list = !cumulative && overlap === 'skip' ? assigned.filter((r) => !r.duplicate) : assigned;
+  const prior = new Set(priorProgress());
+  return {
+    assigned, list,
+    orphans: records.length - assigned.length,
+    skippedDupes: assigned.length - list.length,
+    replaces: !cumulative && overlap === 'replace' ? store.replacedByImport(impDealId(), list).filter((p) => prior.has(p)) : [],
+  };
+}
 
 /**
  * כותב את הייבוא שבהקשר הפעיל: חפיפה, זיכרון שיוכים, אלוקציה, שמירת הקובץ והדיווחים.
@@ -2359,50 +2551,38 @@ function progressPreview() {
 async function commitProgressImport({ remember = true } = {}) {
   const dealId = impDealId();
   const step = (name) => { importCtx.step = name; };
-  const overlap = importCtx.overlap || 'skip';
-  let list = (importCtx.records || []).filter((r) => r.lineId || r.teamId);
-  const orphans = (importCtx.records || []).length - list.length;
-
-  // טיפול בחפיפה בין דוחות (רק במצב "שעות לתקופה"; דוח מצטבר מטפל בזה בעצמו)
-  let replaced = 0, skippedDupes = 0;
-  if (!importCtx.cumulative) {
-    if (overlap === 'skip') {
-      const before = list.length;
-      list = list.filter((r) => !r.duplicate);
-      skippedDupes = before - list.length;
-    } else if (overlap === 'replace' && importCtx.dateRange) {
-      step('מחיקת הדיווחים הקודמים בטווח');
-      replaced = await store.clearImportedProgressRange({
-        dealId,
-        from: importCtx.dateRange.from, to: importCtx.dateRange.to,
-        lineIds: [...new Set(list.map((r) => r.lineId).filter(Boolean))],
-      });
-    }
-  }
-  if (!list.length) return { added: 0, orphans, skippedDupes, replaced, fallbackReason: '' };
+  const { list, orphans, skippedDupes, replaces } = importPlan();
+  const notes = [];
+  if (!list.length) return { added: 0, orphans, skippedDupes, replaced: 0, notes };
 
   // 1) הנתונים עצמם — ראשונים. כל השאר (זיכרון שיוכים, עותק הקובץ) משני להם,
   //    ואסור שתקלה או המתנה שם (למשל בקשת הרשאה לתיקייה) תעכב את הקליטה.
   const fileId = uid('file');
   for (const r of list) r.fileId = fileId;
   step('שמירת הדיווחים');
-  await store.addProgressMany(list);
+  await store.addProgressMany(list, { replaces });
 
-  // 2) זיכרון השיוך לייבוא הבא + האלוקציה ברמת העסקה (לתיקון בדיעבד)
+  // 2) זיכרון השיוך לייבוא הבא + האלוקציה ברמת העסקה (לתיקון בדיעבד). הדיווחים כבר נשמרו,
+  //    ולכן תקלה כאן לא נחשבת כישלון של הקליטה — ניסיון חוזר היה סופר אותם פעמיים
   step('שמירת השיוכים');
-  if (remember) {
-    const teamName = new Map(store.teamsOf(dealId).map((t) => [t.id, t.name]));
-    await store.rememberPeopleTeams((importCtx.people || []).map((p) => {
-      const splits = (importCtx.peopleAlloc[p.key] || []).map((sp) => ({
-        teamName: teamName.get(sp.teamId) || '',
-        roleName: store.findLine(sp.lineId)?.line.roleName || '',
-        pct: sp.pct,
-      })).filter((sp) => sp.teamName);
-      return { key: p.key, name: p.name, teamName: splits[0]?.teamName || '', roleName: splits[0]?.roleName || '', splits };
-    }));
-  }
-  for (const p of importCtx.people || []) {
-    await store.setAllocation(dealId, p.key, importCtx.peopleAlloc[p.key] || []);
+  try {
+    if (remember) {
+      const teamName = new Map(store.teamsOf(dealId).map((t) => [t.id, t.name]));
+      await store.rememberPeopleTeams((importCtx.people || []).map((p) => {
+        const splits = (importCtx.peopleAlloc[p.key] || []).map((sp) => ({
+          teamName: teamName.get(sp.teamId) || '',
+          roleName: store.findLine(sp.lineId)?.line.roleName || '',
+          pct: sp.pct,
+        })).filter((sp) => sp.teamName);
+        return { key: p.key, name: p.name, teamName: splits[0]?.teamName || '', roleName: splits[0]?.roleName || '', splits };
+      }));
+    }
+    for (const p of importCtx.people || []) {
+      await store.setAllocation(dealId, p.key, importCtx.peopleAlloc[p.key] || []);
+    }
+  } catch (err) {
+    console.error('שמירת השיוכים נכשלה', err);
+    notes.push('השיוך לא נשמר לייבוא הבא');
   }
 
   // 3) עותק קובץ הדוח בתיקיית העסקה (או בתוך המערכת). בדוח מצרפי — הקובץ המפוצל של התיק.
@@ -2414,10 +2594,9 @@ async function commitProgressImport({ remember = true } = {}) {
     .catch((err) => ({ fallbackReason: err?.message || 'שמירת הקובץ נכשלה' }));
   const doc = await Promise.race([saving, new Promise((res) => setTimeout(() => res({ pending: true }), 6000))]);
   step('');
-  return {
-    added: list.length, orphans, skippedDupes, replaced,
-    fallbackReason: doc?.pending ? 'שמירת עותק הקובץ בתיקייה עדיין מתבצעת (ייתכן שהדפדפן מבקש אישור גישה)' : (doc?.fallbackReason || ''),
-  };
+  if (doc?.pending) notes.push('שמירת עותק הקובץ בתיקייה עדיין מתבצעת (ייתכן שהדפדפן מבקש אישור גישה)');
+  else if (doc?.fallbackReason) notes.push(`קובץ הדוח: ${doc.fallbackReason}`);
+  return { added: list.length, orphans, skippedDupes, replaced: replaces.length, notes };
 }
 
 /**
@@ -2426,10 +2605,8 @@ async function commitProgressImport({ remember = true } = {}) {
  */
 function importBlocker(res) {
   const records = res.records || [];
-  const assigned = records.filter((r) => r.lineId || r.teamId);
-  const skipDupes = !importCtx.cumulative && (importCtx.overlap || 'skip') === 'skip';
-  const ready = skipDupes ? assigned.filter((r) => !r.duplicate) : assigned;
-  if (ready.length) return null;
+  const { assigned, list } = importPlan();
+  if (list.length) return null;
 
   let text, fix = null;
   if (!records.length) {
@@ -2441,32 +2618,30 @@ function importBlocker(res) {
     text = `${n === 1 ? 'האדם שבדוח לא שויך' : `אף אחד מ-${n} האנשים שבדוח לא שויך`} לשורת תקציב — שייך בסעיף "שיוך לשורות התקציב" (או "שיוך מהיר של כולם לצוות").`;
   } else {
     text = `כל ${assigned.length} השורות כבר דווחו בעבר (אותו אדם, תאריך ושורת תקציב), ולכן ידולגו.`;
-    fix = btn('החלף את הדיווחים הקודמים בטווח');
-    fix.title = 'מוחק את מה שיובא קודם בטווח התאריכים של הדוח, וקולט את הדוח הזה במקומו';
-    fix.addEventListener('click', () => { importCtx.overlap = 'replace'; renderProgressImportModal(); });
+    fix = btn('החלף את הדיווחים הקודמים');
+    fix.title = 'מה שיובא קודם לאותם אנשים ולאותה תקופה, מאותו סוג מסמך, יוחלף בתוכן הקובץ הזה';
+    fix.addEventListener('click', () => { importCtx.overlap = 'replace'; markImportTouched(); renderProgressImportModal(); });
   }
-  const node = document.createElement('div');
-  node.className = 'imp-block';
-  node.setAttribute('role', 'alert');
-  const span = document.createElement('span');
-  span.textContent = text;
-  node.append(span);
-  if (fix) node.append(fix);
-  return node;
+  return blockNote(text, fix);
 }
+
+/** הודעה ליד כפתור שמירה חסום: למה אי אפשר, ואם יש — תיקון בלחיצה */
+const blockNote = (text, fix = null) => ui.el('div', { class: 'imp-block', role: 'alert' }, [ui.el('span', { text }), fix]);
 
 function renderProgressImportModal() {
   const snap = impSnap();
   const res = progressPreview();
   const sub = importCtx.parent || null;   // חלק מדוח מצרפי: רק שיוך האנשים, בלי שמירה
+  const sourceKind = importCtx.sourceKind || 'import';
+  const periodsOf = (source) => new Set(priorProgress().filter((p) => p.source === source).map((p) => p.billPeriod));
+  const [same, billed] = [periodsOf(sourceKind), sourceKind === 'import' ? periodsOf('invoice') : new Set()];
   const body = ui.renderProgressImportPreview({
     sheets: importCtx.sheets, sheetIndex: importCtx.sheetIndex, headerRow: importCtx.headerRow,
     mapping: importCtx.mapping, people: importCtx.people, peopleAlloc: importCtx.peopleAlloc,
-    cumulative: importCtx.cumulative, sourceKind: importCtx.sourceKind || 'import', teams: snap.teams, records: res.records,
-    unmatched: res.unmatched, skipped: res.skipped, duplicates: res.duplicates,
-    dateRange: res.dateRange, overlap: importCtx.overlap || 'skip',
-    billPeriods: res.billPeriods || [],
-    knownPeriods: store.billPeriodsOf(impDealId()),
+    cumulative: importCtx.cumulative, sourceKind, teams: snap.teams, res, plan: importPlan(),
+    overlap: importCtx.overlap || 'skip',
+    knownPeriods: res.billPeriods.filter((b) => same.has(b)),
+    billedPeriods: res.billPeriods.filter((b) => billed.has(b)),
     peopleMatch: importCtx.peopleMatch || {},
     sub: !!sub,
     matter: sub ? null : importCtx.matter || null, dealName: snap.deal.name,
@@ -2519,17 +2694,15 @@ function renderProgressImportModal() {
     const extra = [
       res2.orphans ? `${res2.orphans} ללא שיוך` : '',
       res2.skippedDupes ? `${res2.skippedDupes} כפילויות דולגו` : '',
-      res2.replaced ? `${res2.replaced} דיווחים קודמים בטווח הוחלפו` : '',
-      res2.fallbackReason ? `קובץ הדוח: ${res2.fallbackReason}` : '',
+      res2.replaced ? `${res2.replaced} דיווחים קודמים הוחלפו` : '',
+      ...res2.notes,
     ].filter(Boolean).join(' · ');
     ui.toast(`${res2.added} עדכונים נוספו למעקב${extra ? ` · ${extra}` : ''}`);
     state.tab = 'reports';
     localStorage.setItem(LS.tab, 'reports');
     render();
   });
-  const cancel = btn('ביטול');
-  cancel.addEventListener('click', closeModal);
-  openModal({ title: `ייבוא דוח שעות ← ${snap.deal.name} · ${importCtx.file.name}`, body, actions: [block, save, cancel].filter(Boolean), wide: true });
+  openModal({ title: `ייבוא דוח שעות ← ${snap.deal.name} · ${importCtx.file.name}`, body, actions: [block, save, cancelBtn()].filter(Boolean), wide: true });
 }
 
 function exportReviewCSV() {
@@ -2673,7 +2846,7 @@ function exportProgressCSV() {
         { t: 'table',
           head: ['עורך דין / עובד', 'צוות', 'שורת תקציב', 'שעות', 'אחוז'],
           fmt: ['text', 'text', 'text', 'hours', 'pct'],
-          rows: store.allocationBreakdown(snap.deal.id).flatMap((p) => (p.splits.length
+          rows: store.allocationBreakdown(snap.deal.id, snap).flatMap((p) => (p.splits.length
             ? p.splits.map((sp) => [p.name, teamName.get(sp.teamId) || '', lineLabel.get(sp.lineId) || '', sp.hours, sp.pct / 100])
             : [[p.name, '', '— ללא שיוך —', p.hours, '']])) },
       ] },
@@ -2701,70 +2874,100 @@ async function startBudgetImport(file) {
   try { sheets = await readTabularFile(file); }
   catch (err) { return ui.toast(err.message || 'קריאת הקובץ נכשלה', 'error'); }
 
-  const roles = store.rateCardFor(snap.deal).roles;
-  const parsed = parseBudgetSheet(sheets[0].rows, roles.map((r) => r.name));
-  if (!parsed.teams.length) return ui.toast('לא זוהה מבנה תקציב בגיליון', 'error');
-
-  const body = ui.renderBudgetImportPreview(parsed, { roles });
-  const save = btn('צור צוותים', { primary: true, iconName: 'check' });
-  save.addEventListener('click', async () => {
-    const applyFactor = els.modalBody.querySelector('[data-imp="applyFactor"]')?.checked;
-    const applyRates = els.modalBody.querySelector('[data-imp="applyRates"]')?.checked;
-    closeModal();
-    await applyBudgetImport(parsed, { applyFactor, applyRates });
-  });
-  const cancel = btn('ביטול');
-  cancel.addEventListener('click', closeModal);
-  openModal({ title: `ייבוא תקציב · ${file.name}`, body, actions: [save, cancel], wide: true });
+  // התקציב אינו תמיד בגיליון הראשון: נבחר הגיליון שזוהו בו הכי הרבה שורות, ואפשר להחליף
+  const roleNames = store.rateCardFor(snap.deal).roles.map((r) => r.name);
+  const found = sheets.map((s) => ({ name: s.name, parsed: parseBudgetSheet(s.rows, roleNames) })).filter((s) => s.parsed.teams.length);
+  if (!found.length) return ui.toast('לא זוהה מבנה תקציב בקובץ', 'error');
+  const size = (s) => s.parsed.teams.reduce((n, t) => n + t.lines.length, 0);
+  const show = (index) => {
+    const plan = planBudgetImport(found[index].parsed, snap);
+    const body = ui.renderBudgetImportPreview(plan, { sheets: found.map((s) => s.name), sheetIndex: index, sheetCount: sheets.length });
+    body.querySelector('[data-budget-sheet]')?.addEventListener('change', (e) => show(Number(e.target.value)));
+    const save = btn('ייבא תקציב', { primary: true, iconName: 'check' });
+    save.addEventListener('click', async () => {
+      const on = (name) => !!body.querySelector(`[data-imp="${name}"]`)?.checked;
+      save.disabled = true;
+      await applyBudgetImport(plan, { applyFactor: on('applyFactor'), applyRates: on('applyRates') });
+    });
+    openModal({ title: `ייבוא תקציב · ${file.name}`, body, actions: [save, cancelBtn()], wide: true, form: true, enter: false });
+  };
+  show(found.reduce((best, s, i) => (size(s) > size(found[best]) ? i : best), 0));
 }
 
-async function applyBudgetImport(parsed, { applyFactor, applyRates }) {
+/** מה הייבוא ישנה, לפני שמשנים: צוותים (עדכון או חדש), דרגות חדשות ותעריפים שונים בתעריפון המשותף, ומקדם החריגה */
+function planBudgetImport(parsed, snap) {
+  const card = store.rateCardFor(snap.deal);
+  const inCard = new Map(card.roles.map((r) => [normRoleName(r.name), r]));
+  const rates = new Map();   // דרגה → התעריף שבגיליון. טבלת התעריפים קודמת לתעריף שנגזר משורה
+  const names = new Map();
+  for (const l of parsed.teams.flatMap((t) => t.lines)) {
+    const key = normRoleName(l.roleName);
+    if (!names.has(key)) names.set(key, l.roleName.trim());
+    // דרגה שאינה בתעריפון: בלי טבלת תעריפים בקובץ, התעריף נגזר מהשורה עצמה
+    const rate = l.rate || (!inCard.has(key) && l.cost > 0 && l.budgetHours > 0 ? round2(l.cost / l.budgetHours) : 0);
+    if (rate > 0 && !rates.has(key)) rates.set(key, rate);
+  }
+  for (const r of parsed.roles) if (r.rate > 0) rates.set(normRoleName(r.name), r.rate);
+  return {
+    parsed, card,
+    teams: matchBudgetTeams(parsed.teams, snap.teams),
+    newRoles: [...names].filter(([key]) => !inCard.has(key)).map(([key, name]) => ({ name, rate: rates.get(key) || 0 })),
+    rateChanges: [...rates].filter(([key, rate]) => inCard.has(key) && num(inCard.get(key).rate) !== rate)
+      .map(([key, rate]) => ({ id: inCard.get(key).id, name: inCard.get(key).name, from: num(inCard.get(key).rate), to: rate })),
+    // התעריפון משותף: שינוי בו נראה גם בעסקאות האחרות שמשתמשות בו
+    otherDeals: store.cache.deals.filter((d) => d.id !== snap.deal.id && store.rateCardFor(d).id === card.id).length,
+    factor: parsed.overrunFactor !== null && parsed.overrunFactor !== snap.deal.overrunFactor ? parsed.overrunFactor : null,
+  };
+}
+
+async function applyBudgetImport(plan, { applyFactor, applyRates }) {
   const deal = store.getDeal(state.dealId);
-  const card = store.rateCardFor(deal);
+  const { card, newRoles } = plan;
+  const newRate = new Map(applyRates ? plan.rateChanges.map((c) => [c.id, c.to]) : []);
+  let { roles } = card;
+  if (newRoles.length || newRate.size) {
+    ({ roles } = await store.saveRateCard({
+      id: card.id,
+      roles: [
+        ...card.roles.map((r) => (newRate.has(r.id) ? { ...r, rate: newRate.get(r.id) } : r)),
+        ...newRoles.map((r) => ({ id: uid('role'), ...r, junior: /מתמח|סטודנט|junior|intern/i.test(r.name) })),
+      ],
+    }));
+  }
+  if (applyFactor && plan.factor !== null) await store.saveDeal({ id: deal.id, overrunFactor: plan.factor });
+  const dealFactor = store.getDeal(deal.id).overrunFactor;
 
-  // דרגות חדשות שזוהו בגיליון
-  const byName = new Map(card.roles.map((r) => [r.name.trim(), r]));
-  let cardChanged = false;
-  for (const t of parsed.teams) {
-    for (const l of t.lines) {
-      const name = l.roleName.trim();
-      if (!byName.has(name)) {
-        const role = { id: uid('role'), name, rate: l.rate || 0, junior: /מתמח|סטודנט|junior|intern/i.test(name) };
-        card.roles.push(role); byName.set(name, role); cardChanged = true;
-      } else if (applyRates && l.rate > 0) {
-        byName.get(name).rate = l.rate; cardChanged = true;
-      }
+  const roleOf = (name) => roles.find((r) => normRoleName(r.name) === normRoleName(name));
+  const hoursOf = (l, factor) => ({
+    estHours: l.estHours,
+    // אם שעות התקציב בגיליון אינן נגזרות מהנוסחה — נשמרות כדריסה מפורשת
+    hoursOverride: l.budgetHours > 0 && l.budgetHours !== roundUpHours(l.estHours * (1 + factor)) ? l.budgetHours : null,
+  });
+  const newLine = (l, factor) => ({ roleId: roleOf(l.roleName)?.id || '', roleName: l.roleName.trim(), ...hoursOf(l, factor) });
+
+  let updated = 0;
+  for (const t of plan.teams) {
+    const team = t.team ? store.getTeam(t.team.id) : null;
+    if (!team) {
+      // צוות שזוהה ללא שורות מקבל את מתודולוגיית הבסיס — שורה לכל דרגה, אפס שעות
+      const lines = t.pairs.length ? t.pairs.map((p) => newLine(p.line, dealFactor)) : roles.map((r) => ({ roleId: r.id, roleName: r.name }));
+      await store.saveTeam({ dealId: deal.id, name: t.name, lines });
+      continue;
     }
+    const factor = team.overrunFactor ?? dealFactor;
+    const lines = team.lines.map((l) => {
+      const hit = t.pairs.find((p) => p.existing?.id === l.id);
+      return hit ? { ...l, ...hoursOf(hit.line, factor) } : l;
+    });
+    await store.saveTeam({ id: team.id, lines: [...lines, ...t.pairs.filter((p) => !p.existing).map((p) => newLine(p.line, factor))] });
+    updated += 1;
   }
-  if (applyRates) {
-    for (const r of parsed.roles) {
-      const hit = byName.get(r.name.trim());
-      if (hit && r.rate > 0) { hit.rate = r.rate; cardChanged = true; }
-    }
-  }
-  if (cardChanged) await store.saveRateCard(card);
-
-  if (applyFactor && parsed.overrunFactor !== null) {
-    await store.saveDeal({ id: deal.id, overrunFactor: parsed.overrunFactor });
-  }
-
-  const factor = applyFactor && parsed.overrunFactor !== null ? parsed.overrunFactor : deal.overrunFactor;
-  const base = store.nextTeamOrder(deal.id);
-  const teams = parsed.teams.map((t, i) => ({
-    id: uid('team'), dealId: deal.id, name: t.name, order: base + i,
-    // צוות שזוהה ללא שורות מקבל את מתודולוגיית הבסיס — שורה לכל דרגה, אפס שעות
-    lines: (t.lines.length ? t.lines : card.roles.map((r) => ({ roleName: r.name, estHours: 0, budgetHours: 0 }))).map((l) => ({
-      id: uid('ln'),
-      roleId: byName.get(l.roleName.trim())?.id || '',
-      roleName: l.roleName.trim(),
-      estHours: l.estHours,
-      // אם שעות התקציב בגיליון אינן נגזרות מהנוסחה — נשמרות כדריסה מפורשת
-      hoursOverride: l.budgetHours > 0 && l.budgetHours !== roundUpHours(l.estHours * (1 + factor)) ? l.budgetHours : null,
-      rateOverride: null,
-    })),
-  }));
-  for (const t of teams) await store.saveTeam(t);
-  ui.toast(`${teams.length} צוותים יובאו מהגיליון`);
+  closeModal();
+  const added = plan.teams.length - updated;
+  ui.toast([
+    added ? (added === 1 ? 'צוות אחד נוסף' : `${added} צוותים נוספו`) : '',
+    updated ? (updated === 1 ? 'צוות אחד עודכן' : `${updated} צוותים עודכנו`) : '',
+  ].filter(Boolean).join(' · '));
   state.tab = 'budget';
   render();
 }
@@ -2814,7 +3017,9 @@ function exportProfit() {
       { t: 'gap' },
       { t: 'kv', rows: [
         ['יעד רווחיות', P.target, 'pct'],
-        [P.hasCap ? 'שכ"ט מוסכם / תקרה' : 'מודל שכ"ט', P.hasCap ? P.cap : 'שעתי', P.hasCap ? 'money' : 'text'],
+        ['מודל שכר טרחה', FEE_MODELS.find((f) => f.id === snap.deal.feeModel)?.label || ''],
+        ...(P.hasFee ? [[feeLabelOf(snap.deal), P.fee, 'money']] : []),
+        ...(feeNoteOf(snap.deal) ? [['', feeNoteOf(snap.deal)]] : []),
       ] },
       { t: 'gap' },
       { t: 'table',
@@ -2879,7 +3084,7 @@ function exportDealCSV() {
         ['תעריף ממוצע כולל', snap.blendedAll, 'money'],
         ['בלנדד בפועל', snap.blendedActual, 'money'],
         ['תעריף ממוצע בפועל', snap.effectiveRate, 'money'],
-        ...(snap.hasFee ? [['שכ"ט מוסכם / תקרה', snap.agreedFee, 'money']] : []),
+        ...(snap.hasFee ? [[feeLabelOf(snap.deal), snap.agreedFee, 'money']] : []),
         ...(snap.realized?.applies ? [
           ['בלנדד שהתקבל בפועל (ללא ג\'וניור)', snap.realized.blendedSenior, 'money'],
           ['בלנדד שהתקבל בפועל (כל השעות)', snap.realized.blendedAll, 'money'],
@@ -2893,8 +3098,8 @@ function exportDealCSV() {
     sheets.push({
       name: 'תעריפים אפקטיביים',
       blocks: [
-        { t: 'title', text: 'תקרת שכ"ט ותעריפים אפקטיביים' },
-        { t: 'sub', text: `תקציב ${snap.budgetCost} מול תקרה ${snap.agreedFee} — הנחה אפקטיבית ${fmtPct(snap.capBudget.discountPct, 1)}` },
+        { t: 'title', text: `${feeLabelOf(snap.deal)} ותעריפים אפקטיביים` },
+        { t: 'sub', text: `תקציב ${fmtMoney(snap.budgetCost)} מול ${feeLabelOf(snap.deal)} ${fmtMoney(snap.agreedFee)} — הנחה אפקטיבית ${fmtPct(snap.capBudget.discountPct, 1)}` },
         { t: 'gap' },
         { t: 'table',
           head: ['דרגה', 'תעריף נומינלי', 'תעריף אפקטיבי', 'הפרש'],
@@ -2980,7 +3185,7 @@ function savedContactCols() {
 function openDealContactsModal() {
   const snap = currentSnapshot();
   if (!snap) return;
-  const rows = store.dealContacts(snap.deal.id);
+  const rows = store.dealContacts(snap.deal.id, snap);
   if (!rows.length) return ui.toast('אין אנשי צוות משויכים לעסקה', 'error');
   const on = savedContactCols();
   const body = ui.renderDealContactsForm({
@@ -3087,7 +3292,6 @@ function startEmailsImport() {
     for (const r of picked) { if (title) r.title = title; if (team) r.team = team; }
     draw();
   });
-  form.addEventListener('submit', (e) => e.preventDefault());
   draw();
 
   const apply = btn('הוסף לספרייה', { primary: true, iconName: 'check' });
@@ -3105,6 +3309,7 @@ function startEmailsImport() {
         title: r.title.trim(), defaultTeamName: r.team.trim(), email: r.email, phone: '',
       },
     }));
+    apply.disabled = true;
     const res = await store.applyContactsImport(decisions);
     closeModal();
     render();
@@ -3114,22 +3319,19 @@ function startEmailsImport() {
       render();
     }, 10);
   });
-  const cancel = btn('ביטול');
-  cancel.addEventListener('click', closeModal);
-  openModal({ title: 'הוספת אנשי צוות מרשימת מיילים', body: form, actions: [apply, cancel], wide: true });
-  text.focus();
+  openModal({ title: 'הוספת אנשי צוות מרשימת מיילים', body: form, actions: [apply, cancelBtn()], wide: true, form: true, enter: false });
 }
 
 async function startPeopleImport(file) {
   let sheets;
   try { sheets = await readTabularFile(file); } catch (err) { return ui.toast(err.message || 'קריאת הקובץ נכשלה', 'error'); }
-  const sheet = pickBestSheet(sheets) || sheets[0];
-  if (!sheet || !sheet.rows?.length) return ui.toast('לא נמצאו שורות בקובץ', 'error');
-  const headerRow = detectHeaderRow(sheet.rows);
-  const header = sheet.rows[headerRow] || [];
-  const mapping = guessContactMapping(header);
-  const body = sheetBody(sheet.rows, headerRow);
-  const { contacts, skipped } = rowsToContacts(body, mapping);
+  if (!sheets.some((s) => s.rows?.length)) return ui.toast('לא נמצאו שורות בקובץ', 'error');
+  const picked = pickContactSheet(sheets);
+  if (picked?.mapping.name === undefined) return ui.toast('לא נמצאה בקובץ עמודה של שמות. הכותרת שלה צריכה להיות "שם" או "שם מלא"', 'error');
+  const { headerRow, mapping } = picked;
+  const sheet = sheets[picked.index];
+  const header = sheet.rows[headerRow];
+  const { contacts, skipped } = rowsToContacts(sheetBody(sheet.rows, headerRow), mapping);
 
   // סטטוס לכל שורה מול הספרייה: חדש · זהה · עדכון · התאמה מקורבת
   const rows = contacts.map((c) => {
@@ -3142,7 +3344,8 @@ async function startPeopleImport(file) {
     return { contact: c, status: same ? 'same' : (exact ? 'update' : 'fuzzy'), personId: match.id, match };
   });
 
-  const form = ui.renderContactsImportPreview({ rows, header, mapping, fileName: file.name, skipped });
+  const fileName = sheets.length > 1 ? `${file.name} · גיליון "${sheet.name}"` : file.name;
+  const form = ui.renderContactsImportPreview({ rows, header, mapping, fileName, skipped });
   const apply = btn('ייבא', { primary: true, iconName: 'check' });
   apply.addEventListener('click', async () => {
     const fillEmptyOnly = form.querySelector('[data-import-mode]')?.value !== 'full';
@@ -3151,6 +3354,7 @@ async function startPeopleImport(file) {
       fillEmptyOnly,
       action: form.querySelector(`[data-row-action="${i}"]`)?.value || 'skip',
     }));
+    apply.disabled = true;
     const res = await store.applyContactsImport(decisions);
     closeModal();
     render();
@@ -3160,9 +3364,7 @@ async function startPeopleImport(file) {
       render();
     }, 10);
   });
-  const cancel = btn('ביטול');
-  cancel.addEventListener('click', closeModal);
-  openModal({ title: 'ייבוא אנשי קשר מאקסל', body: form, actions: [apply, cancel], wide: true });
+  openModal({ title: 'ייבוא אנשי קשר מאקסל', body: form, actions: [apply, cancelBtn()], wide: true, form: true, enter: false });
 }
 
 function exportPortfolioCSV() {
@@ -3182,11 +3384,11 @@ function exportPortfolioCSV() {
         rows: list.map((s) => [
           s.deal.name, s.deal.client, (DEAL_STATUSES.find((x) => x.id === s.deal.status) || {}).label || s.deal.status,
           s.budgetHours, s.actualHours, s.budgetCost, s.actualCost, s.remainingCost,
-          s.util, s.agreedFee || '', s.margin === null ? '' : s.margin, s.eac === null ? '' : s.eac,
+          s.util, s.hasFee ? s.agreedFee : '', s.margin === null ? '' : s.margin, s.eac === null ? '' : s.eac,
         ]),
         total: ['סה"כ', '', '', sum((s) => s.budgetHours), sum((s) => s.actualHours),
           sum((s) => s.budgetCost), sum((s) => s.actualCost), sum((s) => s.remainingCost), '',
-          sum((s) => s.agreedFee), '', ''] },
+          sum((s) => (s.hasFee ? s.agreedFee : 0)), '', ''] },
     ],
   }]);
 }
@@ -3199,7 +3401,7 @@ function openBackupModal() {
   const stats = ui.el('div', { class: 'facts' }, [
     ui.el('div', { class: 'fact' }, [ui.el('span', { class: 'fact__label', text: 'עסקאות' }), ui.el('span', { class: 'fact__value num', text: String(store.cache.deals.length) })]),
     ui.el('div', { class: 'fact' }, [ui.el('span', { class: 'fact__label', text: 'צוותים' }), ui.el('span', { class: 'fact__value num', text: String(store.cache.teams.length) })]),
-    ui.el('div', { class: 'fact' }, [ui.el('span', { class: 'fact__label', text: 'רישומי ביצוע' }), ui.el('span', { class: 'fact__value num', text: String(store.cache.entries.length) })]),
+    ui.el('div', { class: 'fact' }, [ui.el('span', { class: 'fact__label', text: 'דיווחי ביצוע' }), ui.el('span', { class: 'fact__value num', text: String(store.cache.progress.length + store.cache.entries.length) })]),
   ]);
 
   // תיקיית העבודה: הקובץ שבה הוא מקור האמת; הדפדפן רק מטמון
@@ -3252,8 +3454,20 @@ async function importBackup(file) {
   try { data = JSON.parse(await file.text()); }
   catch { return ui.toast('קובץ JSON לא תקין', 'error'); }
   if (!store.isValidBackup(data)) return ui.toast('הקובץ אינו גיבוי של מערכת התקציבים', 'error');
-  confirmModal('שחזור מגיבוי', `הגיבוי מכיל ${data.deals.length} עסקאות ו-${data.entries.length} רישומים. כל הנתונים הקיימים יוחלפו.`, async () => {
-    await store.applyBackup(data);
+  const records = (data.progress || []).length + (data.entries || []).length;
+  // תיקיית העבודה מתעדכנת מיד אחרי השחזור, והגיבוי היומי שבה הוא מתחילת היום — לכן נשמר קודם עותק של המצב עכשיו
+  const inFolder = workFolder.getStatus().state === 'ready';
+  const keep = inFolder
+    ? `עותק של המצב הנוכחי יישמר קודם בתיקיית העבודה, בתת-התיקייה "${fileStore.BACKUP_DIR}".`
+    : 'המצב הנוכחי לא נשמר לבד. כדי שאפשר יהיה לחזור אליו, כדאי להוריד אותו קודם ב"ייצוא גיבוי".';
+  confirmModal('שחזור מגיבוי', `הגיבוי מכיל ${data.deals.length} עסקאות ו-${records} דיווחי ביצוע. כל הנתונים הקיימים יוחלפו. ${keep}`, async () => {
+    try {
+      if (inFolder) await fileStore.writeBackupCopy(`לפני-שחזור-${workFolder.stampName()}.json`, JSON.stringify(await store.collectBackup()));
+    } catch (err) {
+      return ui.toast(`השחזור לא בוצע, כי עותק של המצב הנוכחי לא נשמר בתיקייה (${err?.message || err})`, 'error');
+    }
+    try { await store.applyBackup(data); }
+    catch (err) { return ui.toast(`השחזור נכשל, והנתונים הקיימים לא השתנו (${err?.message || err})`, 'error'); }
     state.dealId = null; state.view = 'overview';
     ui.toast('השחזור הושלם');
     render();
@@ -3266,14 +3480,22 @@ async function importBackup(file) {
 
 function registerSW() {
   if (!('serviceWorker' in navigator)) return;
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
-    let reloading = false;
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (reloading) return;
-      reloading = true;
-      window.location.reload();
-    });
+  // קובץ האופליין (file://) לא יכול לרשום רכיב כזה ואינו צריך אותו — הדחייה צפויה
+  const start = () => navigator.serviceWorker.register('./sw.js').catch(() => {});
+  // האתחול ממתין לנתונים, ועד שמגיעים לכאן הדף בדרך כלל כבר נטען — אירוע load לא יגיע שוב
+  if (document.readyState === 'complete') start();
+  else window.addEventListener('load', start, { once: true });
+
+  let controlled = !!navigator.serviceWorker.controller;
+  let reloading = false;
+  // גרסה חדשה נטענת כשאין הקלדה או חלון פתוח, ואחרי שכל השמירות הסתיימו
+  const reload = () => (db.writeState().pending ? setTimeout(() => whenIdle(reload), 300) : window.location.reload());
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    // בביקור הראשון הרכיב רק מתחיל לשרת את הדף; אין גרסה חדשה לטעון
+    if (!controlled) { controlled = true; return; }
+    if (reloading) return;
+    reloading = true;
+    whenIdle(reload);
   });
 }
 

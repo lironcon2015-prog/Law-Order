@@ -107,23 +107,69 @@ export function openDB() {
 
 /* כל כתיבה לנתוני העבודה מדווחת למאזין אחד — כך קובץ הנתונים שבתיקיית העבודה מתעדכן
    אחרי **כל** שינוי, בלי להסתמך על כך שכל פונקציה ב-store תזכור להודיע.
-   `localPrefs` ו-`files` מקומיים למכשיר ואינם חלק מקובץ הנתונים. */
-const LOCAL_ONLY = new Set(['localPrefs', 'files']);
+   `localPrefs` מקומי למכשיר ואינו חלק מקובץ הנתונים (מ-`files` נכנסת אליו רשימת הקבצים, בלי התוכן). */
+const LOCAL_ONLY = new Set(['localPrefs']);
 let writeListener = null;
 export function onDataWrite(fn) { writeListener = fn; }
 
-async function withStore(storeName, mode, fn) {
+/* חלונות פתוחים במקביל: כל חלון מחזיק עותק בזיכרון ושומר רשומות שלמות, ולכן חייב לדעת מיד
+   שחלון אחר כתב. אירוע `storage` מגיע רק לחלונות **האחרים**, ועובד גם מ-file://. */
+const PING_KEY = 'lb_dbWrite';
+let pingStores = new Set();
+let pingTimer = null;
+
+/* כתיבות של החלון הזה: כמה התחילו, וכמה עוד לא נסגרו — כדי שרענון הזיכרון לא ידרוס שינוי שבדרך למסד */
+let started = 0;
+let pending = 0;
+export const writeState = () => ({ started, pending });
+async function tracked(fn) {
+  started += 1; pending += 1;
+  try { return await fn(); } finally { pending -= 1; }
+}
+
+function announce(storeName) {
+  if (writeListener && !LOCAL_ONLY.has(storeName)) writeListener(storeName);
+  pingStores.add(storeName);
+  pingTimer ??= setTimeout(() => {
+    pingTimer = null;
+    const names = [...pingStores].join(',');
+    pingStores = new Set();
+    try { localStorage.setItem(PING_KEY, `${DB_NAME}|${names}|${Date.now()}.${Math.random().toString(36).slice(2, 7)}`); } catch { /* מצב פרטי */ }
+  }, 30);
+}
+
+/** נקרא כשחלון אחר כתב למסד. fn מקבל את שמות הטבלאות */
+export function onRemoteWrite(fn) {
+  window.addEventListener('storage', (e) => {
+    if (e.key !== PING_KEY || !e.newValue) return;
+    const [name, stores] = e.newValue.split('|');
+    if (name === DB_NAME) fn(new Set(stores.split(',')));
+  });
+}
+
+const withStore = (storeName, mode, fn) => (mode === 'readwrite'
+  ? tracked(() => runStore(storeName, mode, fn)) : runStore(storeName, mode, fn));
+
+async function runStore(storeName, mode, fn) {
   const db = await openDB();
   const tx = db.transaction(storeName, mode);
   const store = tx.objectStore(storeName);
   const result = await fn(store);
   await promisifyTx(tx);
-  if (mode === 'readwrite' && writeListener && !LOCAL_ONLY.has(storeName)) writeListener(storeName);
+  if (mode === 'readwrite') announce(storeName);
   return result;
 }
 
 export async function getAll(storeName) {
   return withStore(storeName, 'readonly', (s) => promisifyRequest(s.getAll()));
+}
+
+/** כמה טבלאות בטרנזקציה אחת — תמונה עקבית גם כשחלון אחר כותב באותו רגע */
+export async function readStores(names) {
+  const db = await openDB();
+  const tx = db.transaction(names, 'readonly');
+  const all = await Promise.all(names.map((n) => promisifyRequest(tx.objectStore(n).getAll())));
+  return Object.fromEntries(names.map((n, i) => [n, all[i] || []]));
 }
 
 export async function get(storeName, id) {
@@ -147,10 +193,6 @@ export async function removeMany(storeName, ids) {
   return withStore(storeName, 'readwrite', (s) => { for (const id of ids || []) s.delete(id); });
 }
 
-export async function queryIndex(storeName, indexName, value) {
-  return withStore(storeName, 'readonly', (s) => promisifyRequest(s.index(indexName).getAll(value)));
-}
-
 export async function replaceAll(storeName, records) {
   return withStore(storeName, 'readwrite', (s) => {
     s.clear();
@@ -158,6 +200,35 @@ export async function replaceAll(storeName, records) {
   });
 }
 
-export async function clear(storeName) {
-  return withStore(storeName, 'readwrite', (s) => promisifyRequest(s.clear()));
+/**
+ * שחזור: כל הטבלאות מוחלפות ב**טרנזקציה אחת** — או שהכול נכנס, או ששום דבר לא משתנה.
+ * @param replace { [store]: records } — תוכן חדש במקום הקיים
+ * @param merge   { [store]: { put: records, remove: ids } } — שינוי נקודתי, בלי לרוקן
+ */
+export const replaceStores = (replace, merge = {}) => tracked(() => runReplace(replace, merge));
+
+async function runReplace(replace, merge) {
+  const db = await openDB();
+  const names = [...new Set([...Object.keys(replace), ...Object.keys(merge)])];
+  const tx = db.transaction(names, 'readwrite');
+  const done = promisifyTx(tx);
+  try {
+    for (const [name, records] of Object.entries(replace)) {
+      const s = tx.objectStore(name);
+      s.clear();
+      for (const r of records || []) s.put(r);
+    }
+    for (const [name, change] of Object.entries(merge)) {
+      const s = tx.objectStore(name);
+      for (const r of change.put || []) s.put(r);
+      for (const id of change.remove || []) s.delete(id);
+    }
+  } catch (err) {
+    // רשומה פגומה זורקת מיד; בלי ביטול מפורש הטרנזקציה הייתה נשמרת עם מה שכבר נכתב
+    done.catch(() => {});
+    try { tx.abort(); } catch { /* כבר בוטלה */ }
+    throw err;
+  }
+  await done;
+  for (const name of names) announce(name);
 }

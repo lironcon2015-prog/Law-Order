@@ -16,6 +16,8 @@
 //    הנתונים, והכותרת עצמה נפרסת על שלוש שורות ("שעות"/"לחיוב"). שורה חלקית
 //    מתמזגת לשורה המלאה הקרובה אליה, לפי עמודה.
 
+import { castCell, isTotalsLabel } from './model.js';
+
 const vendorUrl = (file) => (window.__OFFLINE_VENDOR__ && window.__OFFLINE_VENDOR__[file]) || `./vendor/${file}`;
 
 let scriptPromise = null;
@@ -119,15 +121,6 @@ const bandOf = (cx, bands) => {
   return best;
 };
 
-/** תא שהוא מספר טהור מומר למספר, כדי שהמיפוי יזהה שעות/סכומים */
-function castCell(v) {
-  const t = String(v ?? '').trim();
-  if (!t) return '';
-  if (!/^[\d.,\-+₪%\s]+$/.test(t)) return t;
-  const n = Number(t.replace(/[,₪\s]/g, ''));
-  return Number.isFinite(n) && /\d/.test(t) ? n : t;
-}
-
 /* ---------- שלב 3: קיבוץ עמודים לטבלאות ---------- */
 
 const tableCellsOf = (lines) => lines.filter((l) => l.cells.length >= 3).flatMap((l) => l.cells);
@@ -160,8 +153,6 @@ const mostCommon = (list) => {
  * (תיאור שנשבר, כותרת שנפרסה לשתי שורות) נספחת לשורה המלאה הקרובה אליה.
  */
 const isNumeric = (v) => /\d/.test(v) && /^[\d.,₪%\s+-]+$/.test(String(v).trim());
-const isTotalsLabel = (v) => /^(סהכ|סיכום|total|subtotal|grand total)$/
-  .test(String(v ?? '').trim().toLowerCase().replace(/["'׳״]/g, '').replace(/\s+/g, ' '));
 
 function buildRows(lines, bands, avgH) {
   if (!lines.length) return [];
@@ -203,7 +194,7 @@ function buildRows(lines, bands, avgH) {
   });
 
   return placed
-    .map((_, i) => (owner[i] === i ? out[i].map(castCell) : null))
+    .map((_, i) => (owner[i] === i ? out[i].map((c) => castCell(c) ?? '') : null))
     .filter((r) => r && r.some((v) => v !== ''));
 }
 

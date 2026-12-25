@@ -1,12 +1,14 @@
 // ui-admin.js — מסכי ניהול: הגדרות עסקה, ספריית אנשי הצוות, תעריפונים, וטפסי המודאלים
 // (עסקה חדשה, בורר אנשים, אנשי קשר, ייבוא תקציב).
 
-import { DEAL_STATUSES, FEE_MODELS, DEAL_TYPES, dealTypeOf, fmtMoney, fmtHours, fmtPct, normRoleName, FEATURES } from './model.js';
+import {
+  DEAL_STATUSES, FEE_MODELS, DEAL_TYPES, dealTypeOf, fmtMoney, fmtHours, fmtPct, normRoleName, personKey,
+  factorPct, MAX_FACTOR_PCT, feeNoteOf, localISO, todayISO, FEATURES,
+} from './model.js';
 import { BUILD } from './version.js';
-import { personKey } from './importer.js';
 import {
   el, icon, field, fact, button, iconButton, menu, card, table, limitItems, emptyState, fmtDate, fmtDelta,
-  infoTip,
+  infoTip, notice,
 } from './ui-kit.js';
 
 /* ============================================================
@@ -44,11 +46,8 @@ export function renderDealSettings(root, { snap, rateCards }) {
 
   form.append(srow('שכר טרחה ותקציב', 'מודל החיוב והתקרה קובעים את הרווחיות ואת התעריפים האפקטיביים. מקדם החריגה מגדיל את השעות המוערכות לשעות התקציב.', [
     el('div', { class: 'grid-2' }, [
-      field('מודל שכר טרחה', el('select', { class: 'select', name: 'feeModel' }, FEE_MODELS.map((f) => el('option', { value: f.id, text: f.label, selected: f.id === d.feeModel ? 'selected' : null }))),
-        (FEE_MODELS.find((f) => f.id === d.feeModel) || {}).hint),
-      field(d.feeModel === 'retainer' ? 'סכום חודשי (₪)' : 'שכ"ט מוסכם / תקרה (₪)', el('input', { class: 'input num', type: 'number', step: '1000', min: '0', name: 'agreedFee', value: String(d.agreedFee) })),
-      field('מקדם חריגה', el('input', { class: 'input num', type: 'number', step: '0.05', min: '0', max: '2', name: 'overrunFactor', value: String(d.overrunFactor) }),
-        `שעות התקציב = מוערכות × (1 + מקדם), מעוגל כלפי מעלה. ${d.overrunFactor} = תוספת של ${fmtPct(d.overrunFactor)}.`),
+      ...feeFields(d),
+      factorField(d.overrunFactor),
       field('תעריפון', el('select', { class: 'select', name: 'rateCardId' }, rateCards.map((c) => el('option', { value: c.id, text: c.name, selected: c.id === d.rateCardId ? 'selected' : null }))),
         'החלפת תעריפון מתאימה את השורות לפי שם הדרגה.'),
       field('התקדמות מדווחת (%)', el('input', { class: 'input num', type: 'number', step: '5', min: '0', max: '100', name: 'progressPct', value: String(d.progressPct) }),
@@ -66,7 +65,7 @@ export function renderDealSettings(root, { snap, rateCards }) {
     d.baseline
       ? el('div', { class: 'facts' }, [
         fact('תקציב הבסיס', fmtMoney(d.baseline.budgetCost)),
-        fact('נקבע בתאריך', fmtDate(new Date(d.baseline.capturedAt).toISOString().slice(0, 10))),
+        fact('נקבע בתאריך', fmtDate(localISO(new Date(d.baseline.capturedAt)))),
         fact('התקציב הנוכחי', fmtMoney(snap.budgetCost)),
         fact('סטייה', fmtDelta(snap.baselineDelta.delta, 'money'), snap.baselineDelta.delta > 0 ? 'neg' : ''),
       ])
@@ -83,11 +82,43 @@ export function renderDealSettings(root, { snap, rateCards }) {
   ], 'srow--folder'));
 
   extra.append(renderBuildRow());
-  extra.append(srow('מחיקת העסקה', 'מוחקת את העסקה, הצוותים והדיווחים שלה. הפעולה אינה הפיכה — כדאי לייצא גיבוי לפני.', [
+  extra.append(srow('מחיקת העסקה', 'מוחקת את העסקה, הצוותים והדיווחים שלה. הפעולה אינה הפיכה — כדאי לייצא גיבוי לפני. קבצים שנשמרו בתיקיית העבודה נשארים בה.', [
     el('div', {}, [button('מחק את העסקה', { action: 'delete-deal', iconName: 'trash', kind: 'danger' })]),
   ], 'srow--danger', { visible: true }));
   root.append(el('section', { class: 'card card--pad' }, [extra]));
+  paintFeeField(form, d);
 }
+
+/* ---------- שדות שמשותפים להגדרות ולטופס "עסקה חדשה" ---------- */
+
+/** מודל שכר הטרחה והסכום שלו. התווית, ההסבר והסך תלויים במודל — paintFeeField ממלא אותם */
+const feeFields = (d) => [
+  field('מודל שכר טרחה', el('select', { class: 'select', name: 'feeModel' }, FEE_MODELS.map((f) => el('option', { value: f.id, text: f.label, selected: f.id === d.feeModel ? 'selected' : null }))),
+    FEE_MODELS[0].hint),
+  el('label', { class: 'field', dataset: { feeAmount: '1' } }, [
+    el('span', { class: 'field__label' }),
+    el('input', { class: 'input num', type: 'number', step: '1000', min: '0', name: 'agreedFee', value: String(d.agreedFee || 0) }),
+    el('span', { class: 'field__hint', dataset: { feeNote: '1' } }),
+  ]),
+];
+
+/** מתאים את שדה הסכום למודל שנבחר, בלי לבנות את הטופס מחדש (הפוקוס נשאר במקומו) */
+export function paintFeeField(form, deal) {
+  const model = FEE_MODELS.find((f) => f.id === deal.feeModel) || FEE_MODELS[0];
+  const box = form.querySelector('[data-fee-amount]');
+  box.hidden = !model.amount;
+  box.querySelector('.field__label').textContent = model.amount;
+  const note = box.querySelector('[data-fee-note]');
+  note.textContent = feeNoteOf(deal);
+  note.hidden = !note.textContent;
+  const tip = form.querySelector('[name="feeModel"]').closest('.field').querySelector('.infotip');
+  tip.dataset.tip = model.hint;
+  tip.setAttribute('aria-label', `הסבר: ${model.hint}`);
+}
+
+const factorField = (factor) => field('מקדם חריגה (%)', el('input', {
+  class: 'input num', type: 'number', step: '5', min: '0', max: String(MAX_FACTOR_PCT), name: 'overrunFactor', value: factorPct(factor),
+}), 'התוספת לשעות המוערכות, באחוזים: 20 = תוספת של 20%. שעות התקציב מעוגלות כלפי מעלה בכל שורה.');
 
 /**
  * חותמת הגרסה — מאיזה בילד רץ מה שאתה רואה עכשיו.
@@ -122,7 +153,7 @@ export function renderFolderState(root, { state, name, dealFolder, legacy = '' }
       fact('מצב', status, state === 'ready' ? '' : 'warn'),
       fact('תת-התיקייה של העסקה', dealFolder || '—'),
     ]),
-    legacy ? el('p', { class: 'field__hint', text: `קבצים מלפני האיחוד נמצאים בתיקייה "${legacy}" (תיקיית המסמכים הנפרדת של פעם). הם נפתחים גם משם, ואפשר להעביר את תתי-התיקיות של העסקאות לתיקיית העבודה כמו שהן — המערכת תמצא אותם.` }) : null,
+    ...(legacy ? [el('p', { class: 'field__hint', text: `קבצים מלפני האיחוד נמצאים בתיקייה "${legacy}" (תיקיית המסמכים הנפרדת של פעם). הם נפתחים גם משם, ואפשר להעביר את תתי-התיקיות של העסקאות לתיקיית העבודה כמו שהן — המערכת תמצא אותם.` })] : []),
     el('div', { class: 'form-actions form-actions--wrap' }, [
       state === 'none' ? button('חיבור תיקיית עבודה', { action: 'wf-connect', iconName: 'upload' }) : null,
       state === 'prompt' ? button('אישור גישה לתיקייה', { action: 'wf-grant', iconName: 'check' }) : null,
@@ -224,16 +255,43 @@ export function filterPeople(query) {
   const body = document.querySelector('.tbl--people tbody');
   if (!body) return;
   body.classList.toggle('show-all', !!q);
-  let shown = 0;
-  for (const tr of body.querySelectorAll('tr[data-person-id]')) {
-    const hit = !q || (tr.dataset.search || '').includes(q);
-    tr.hidden = !hit;
-    if (hit) shown += 1;
-  }
+  for (const tr of body.querySelectorAll('tr[data-person-id]')) tr.hidden = !!q && !(tr.dataset.search || '').includes(q);
   const more = body.querySelector('.more-row');
   if (more) more.hidden = !!q;
+  paintPeopleCount();
+}
+
+/** "סימון הכל" — רק השורות שמתאימות לחיפוש. רשימה מקוצרת נפתחת, כדי שכל מה שסומן ייראה */
+export function pickAllPeople(on) {
+  const body = document.querySelector('.tbl--people tbody');
+  if (!body) return;
+  if (on) {
+    body.classList.add('show-all');
+    const more = body.querySelector('.more-row');
+    if (more) more.hidden = true;
+  }
+  for (const tr of body.querySelectorAll('tr[data-person-id]')) {
+    if (!tr.hidden) tr.querySelector('[data-pick="person"]').checked = on;
+  }
+  paintPeopleCount();
+}
+
+/** הספירה שליד החיפוש, ומצב תיבת "סימון הכל" — לפי השורות שמוצגות */
+export function paintPeopleCount() {
+  const rows = [...document.querySelectorAll('.tbl--people tr[data-person-id]')];
+  const picked = rows.filter((tr) => tr.querySelector('[data-pick="person"]').checked);
+  const shown = rows.filter((tr) => !tr.hidden);
+  const away = picked.filter((tr) => tr.hidden).length;
+  const on = picked.length - away;
   const count = document.getElementById('people-count');
-  if (count) count.textContent = q ? `${shown} תוצאות` : `${body.querySelectorAll('tr[data-person-id]').length} אנשים`;
+  if (count) {
+    count.textContent = [
+      shown.length === rows.length ? `${rows.length} אנשים` : `${shown.length} תוצאות`,
+      picked.length ? `${picked.length} מסומנים${away ? ` (${away} מהם לא בתוצאות החיפוש)` : ''}` : '',
+    ].filter(Boolean).join(' · ');
+  }
+  const all = document.querySelector('[data-pick="people-all"]');
+  if (all) { all.checked = !!on && on === shown.length; all.indeterminate = !!on && on < shown.length; }
 }
 
 /** טופס איש צוות — לחלון "חדש" ולעריכה מלאה */
@@ -530,19 +588,19 @@ function dealTypeField(d) {
   ]), 'מופיע מתחת לשם העסקה, יחד עם תאריך הפתיחה. ריק — לפי קידומת מספר התיק.');
 }
 
-export function renderDealForm(deal, rateCards) {
-  const d = deal || {};
-  return el('form', { class: 'modal-form', id: 'deal-modal-form' }, [
-    field('שם העסקה', el('input', { class: 'input', name: 'name', value: d.name || '', required: 'required', placeholder: 'רכישת חברת …' })),
+/** טופס "עסקה חדשה" */
+export function renderDealForm(rateCards) {
+  const form = el('form', { class: 'modal-form', id: 'deal-modal-form' }, [
+    field('שם העסקה', el('input', { class: 'input', name: 'name', required: 'required', placeholder: 'רכישת חברת …' })),
     el('div', { class: 'grid-2' }, [
-      field('לקוח', el('input', { class: 'input', name: 'client', value: d.client || '' })),
-      field('מספר תיק', el('input', { class: 'input', name: 'code', value: d.code || '' })),
-      dealTypeField(d),
-      field('תאריך פתיחה', el('input', { class: 'input num', type: 'date', name: 'startDate', value: d.startDate || new Date().toISOString().slice(0, 10) })),
-      field('מודל שכר טרחה', el('select', { class: 'select', name: 'feeModel' }, FEE_MODELS.map((f) => el('option', { value: f.id, text: f.label })))),
-      field('שכ"ט מוסכם / תקרה (₪)', el('input', { class: 'input num', type: 'number', step: '1000', min: '0', name: 'agreedFee', value: '0' })),
-      field('מקדם חריגה', el('input', { class: 'input num', type: 'number', step: '0.05', min: '0', max: '2', name: 'overrunFactor', value: '0.2' }), '0.2 = תוספת של 20% לשעות המוערכות'),
+      field('לקוח', el('input', { class: 'input', name: 'client' })),
+      field('מספר תיק', el('input', { class: 'input', name: 'code' })),
+      dealTypeField({}),
       field('תעריפון', el('select', { class: 'select', name: 'rateCardId' }, rateCards.map((c) => el('option', { value: c.id, text: c.name, selected: c.isDefault ? 'selected' : null })))),
+      field('תאריך פתיחה', el('input', { class: 'input num', type: 'date', name: 'startDate', value: todayISO() })),
+      field('תאריך סגירה יעד', el('input', { class: 'input num', type: 'date', name: 'targetDate' })),
+      factorField(0.2),
+      ...feeFields({ feeModel: 'hourly' }),
     ]),
     el('div', { class: 'field' }, [
       el('span', { class: 'field__label', text: 'צוותים ראשוניים' }),
@@ -550,48 +608,78 @@ export function renderDealForm(deal, rateCards) {
       el('span', { class: 'field__hint', text: 'כל צוות נוצר עם שורה לכל דרגה בתעריפון. אפשר להוסיף ולמחוק צוותים בהמשך.' }),
     ]),
   ]);
+  paintFeeField(form, { feeModel: 'hourly' });
+  return form;
 }
 
-export function renderBudgetImportPreview(parsed, { roles }) {
+/** תצוגה מקדימה של ייבוא תקציב: מה יתעדכן, מה יתווסף, ומה ישתנה בתעריפון המשותף. plan — מ-planBudgetImport ב-app.js */
+export function renderBudgetImportPreview(plan, { sheets, sheetIndex, sheetCount }) {
+  const { parsed, card, teams, newRoles, rateChanges, otherDeals, factor } = plan;
   const wrap = el('div', { class: 'import' });
-  wrap.append(el('p', { class: 'modal-text', text: 'זה מבנה התקציב שזוהה בקובץ. הצוותים ייווצרו בעסקה הנוכחית עם השעות המוערכות שבו.' }));
+  wrap.append(el('p', { class: 'modal-text', text: teams.some((t) => t.team)
+    ? 'צוות ששמו כבר קיים בעסקה מתעדכן במקומו, ורק השעות שבקובץ משתנות. צוות בשם חדש מתווסף.'
+    : 'הצוותים שזוהו יתווספו לעסקה, עם השעות המוערכות שבקובץ.' }));
+  if (sheets.length > 1) {
+    wrap.append(field('גיליון', el('select', { class: 'select', dataset: { budgetSheet: '1' } },
+      sheets.map((name, i) => el('option', { value: String(i), text: name, selected: i === sheetIndex ? 'selected' : null })))));
+  } else if (sheetCount > 1) {
+    wrap.append(notice(`התקציב נקרא מהגיליון "${sheets[0]}". בשאר הגיליונות בקובץ לא זוהה מבנה תקציב.`));
+  }
 
+  // התעריפון משותף לכמה עסקאות, ולכן כל שינוי בו נאמר לפני שהוא קורה
+  const shared = !otherDeals ? '' : ` התעריפון משמש גם ${otherDeals === 1 ? 'עסקה נוספת אחת' : `${otherDeals} עסקאות נוספות`}, והשינוי יחול גם שם.`;
+  if (newRoles.length) {
+    const noRate = newRoles.filter((r) => !r.rate).map((r) => r.name);
+    wrap.append(notice(`דרגות שאינן בתעריפון "${card.name}" ויתווספו אליו: ${newRoles.map((r) => (r.rate ? `${r.name} (${fmtMoney(r.rate)})` : r.name)).join(', ')}.${
+      noRate.length ? ` בקובץ אין תעריף ל: ${noRate.join(', ')}. עד שיוזן תעריף, השעות שלהן לא יתומחרו.` : ''}`, 'warn'));
+  }
   const opts = [];
-  if (parsed.overrunFactor !== null) {
+  if (factor !== null) {
     opts.push(el('label', { class: 'inline-check' }, [
       el('input', { type: 'checkbox', checked: 'checked', dataset: { imp: 'applyFactor' } }),
-      el('span', { text: `החל את מקדם החריגה שזוהה (${fmtPct(parsed.overrunFactor)}) על העסקה` }),
+      el('span', { text: `החל על העסקה את מקדם החריגה שבקובץ (${fmtPct(factor)})` }),
     ]));
   }
-  if (parsed.roles.length) {
+  if (rateChanges.length) {
     opts.push(el('label', { class: 'inline-check' }, [
       el('input', { type: 'checkbox', dataset: { imp: 'applyRates' } }),
-      el('span', { text: `עדכן את התעריפון לתעריפים שזוהו: ${parsed.roles.map((r) => `${r.name} ${fmtMoney(r.rate)}`).join(' · ')}` }),
+      el('span', { text: `עדכן את התעריפון "${card.name}" לפי הקובץ: ${rateChanges.map((r) => `${r.name} מ-${fmtMoney(r.from)} ל-${fmtMoney(r.to)}`).join(' · ')}.${shared}` }),
     ]));
   }
   if (opts.length) wrap.append(el('div', { class: 'stack-sm' }, opts));
 
-  const roleNames = new Set(roles.map((r) => r.name.trim()));
+  const added = new Set(newRoles.map((r) => normRoleName(r.name)));
+  const fate = (t) => (t.team ? 'הצוות הקיים יתעדכן'
+    : t.split ? 'ייווצר בנפרד: בצוות הקיים יש כמה שורות לאותה דרגה' : 'צוות חדש');
+  const row = (t, p, i) => {
+    const name = el('td', {}, i ? [] : [el('span', { class: 'strong', text: t.name }), el('span', { class: 'sub', text: fate(t) })]);
+    if (!p) {
+      return el('tr', {}, [name, el('td', { class: 'muted', colspan: '5',
+        text: t.team ? 'בלי שעות בקובץ. הצוות נשאר כמו שהוא' : 'בלי שעות בקובץ. ייווצר עם שורה לכל דרגה' })]);
+    }
+    const l = p.line;
+    const now = p.existing && p.existing.estHours !== l.estHours ? p.existing.estHours : null;
+    const isNew = added.has(normRoleName(l.roleName));
+    return el('tr', {}, [
+      name,
+      el('td', { text: l.roleName }),
+      el('td', { class: 'num' }, [el('span', { text: fmtHours(l.estHours) }), now === null ? null : el('span', { class: 'sub', text: `כרגע ${fmtHours(now)}` })]),
+      el('td', { class: 'num', text: fmtHours(l.budgetHours) }),
+      el('td', { class: 'num', text: fmtMoney(l.cost) }),
+      el('td', {}, [el('span', { class: `pill pill--${isNew ? 'risk' : 'ok'}`, text: isNew ? 'דרגה חדשה' : 'דרגה קיימת' })]),
+    ]);
+  };
+  const kept = (l) => el('tr', {}, [
+    el('td'),
+    el('td', { class: 'muted', text: l.personName ? `${l.roleName} · ${l.personName}` : l.roleName }),
+    el('td', { class: 'num muted', text: fmtHours(l.estHours) }),
+    el('td', { class: 'muted', colspan: '3', text: 'לא בקובץ. השורה נשארת כמו שהיא' }),
+  ]);
   wrap.append(el('div', { class: 'tbl-scroll' }, el('table', { class: 'tbl tbl--compact' }, [
-    el('thead', {}, el('tr', {}, ['צוות', 'דרגה', 'שעות מוערכות', 'שעות תקציב', 'עלות', 'התאמה'].map((t) => el('th', { text: t })))),
-    el('tbody', {}, parsed.teams.flatMap((t) => (t.lines.length ? t.lines : [null]).map((l, i) => (l === null
-      ? el('tr', {}, [
-        el('td', { class: 'c-strong', text: t.name }),
-        el('td', { class: 'muted', colspan: '4', text: 'בלי שעות בגיליון — ייווצר עם שורה לכל דרגה' }),
-        el('td', { class: 'muted', text: '—' }),
-      ])
-      : el('tr', {}, [
-        el('td', { class: 'c-strong', text: i === 0 ? t.name : '' }),
-        el('td', { text: l.roleName }),
-        el('td', { class: 'num', text: fmtHours(l.estHours) }),
-        el('td', { class: 'num', text: fmtHours(l.budgetHours) }),
-        el('td', { class: 'num', text: fmtMoney(l.cost) }),
-        el('td', {}, [el('span', { class: `pill pill--${roleNames.has(l.roleName.trim()) ? 'ok' : 'risk'}`, text: roleNames.has(l.roleName.trim()) ? 'דרגה קיימת' : 'דרגה חדשה' })]),
-      ]))))),
+    el('thead', {}, el('tr', {}, ['צוות', 'דרגה', 'שעות מוערכות', 'שעות תקציב', 'עלות', 'בתעריפון'].map((t) => el('th', { text: t })))),
+    el('tbody', {}, teams.flatMap((t) => [...(t.pairs.length ? t.pairs : [null]).map((p, i) => row(t, p, i)), ...t.kept.map(kept)])),
   ])));
 
-  if (parsed.notes.length) {
-    wrap.append(el('div', { class: 'stack-sm' }, parsed.notes.map((n) => el('div', { class: 'notice' }, [icon('info'), el('span', { text: n })]))));
-  }
+  if (parsed.notes.length) wrap.append(el('div', { class: 'stack-sm' }, parsed.notes.map((n) => notice(n))));
   return wrap;
 }
