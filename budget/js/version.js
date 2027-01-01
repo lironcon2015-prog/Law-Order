@@ -2,9 +2,9 @@
 // (דרך tools/stamp.mjs) — אין לערוך ידנית. מוצג במסך ההגדרות כדי שאפשר יהיה להשוות
 // בין קובץ אופליין לאתר החי, ובין שני קבצים, בלי לנחש מי חדש יותר.
 export const BUILD = {
-  builtAt: '2026-12-25T17:22:47.605Z',
-  commit: 'dd8aebd',
-  branch: 'claude/peaceful-planck-jue0h8',
-  cache: 'lexbudget-v50',
+  builtAt: '2027-01-01T09:45:48.218Z',
+  commit: '8d7b274',
+  branch: 'claude/gracious-gauss-0jsafn',
+  cache: 'lexbudget-v51',
   channel: 'web'
 };
