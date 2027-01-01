@@ -400,7 +400,7 @@ function step(n, title, { meta = null, aside = null, collapsible = false, open =
 
 
 /** שורות שנקלטות אחרת ממה שכתוב בקובץ, או שנראות כמו טעות בו — מוצג לפני הקליטה */
-export function importWarnings({ badDates, badPeriods, longDays }) {
+export function importWarnings({ badDates, badPeriods, longDays, charges, absent }, overlap = 'skip') {
   const out = [];
   const rowsWith = (n) => (n === 1 ? 'בשורה אחת' : `ב-${n} שורות`);
   if (badDates.count) out.push(`${rowsWith(badDates.count)} התאריך לא נקרא. למשל "${badDates.sample}" יירשם בתאריך ${fmtDate(badDates.date)}.`);
@@ -409,17 +409,39 @@ export function importWarnings({ badDates, badPeriods, longDays }) {
     const d = longDays[0];
     out.push(`יותר מ-24 שעות ביום אחד: ${d.person || 'ללא שם'}, ${fmtHours(d.hours)} שעות ב-${fmtDate(d.date)}${longDays.length > 1 ? `, ועוד ${longDays.length - 1} מקרים` : ''}. כדאי לבדוק שעמודת השעות היא הנכונה.`);
   }
+  if (charges?.nameless.rows) out.push(`${rowsWith(charges.nameless.rows)} בלי שם של עובד (${fmtU(charges.nameless.hours, 'hours')} שעות) לא ייקלטו.`);
+  if (absent?.rows && overlap !== 'replace') {
+    out.push(`${absent.rows === 1 ? 'חיוב אחד שכבר דווח' : `${absent.rows} חיובים שכבר דווחו`} (${fmtU(absent.hours, 'hours')} שעות) באותם ימים לא נמצאים בקובץ, ונשארים במערכת. אם הקובץ הוא תיקון שלהם, למשל תאריך שהשתנה, יש לבחור "החלף".`);
+  }
   return out;
 }
 
 const US_DATES = 'התאריכים בקובץ כתובים בסדר אמריקאי (חודש/יום/שנה), וכך הם נקראו.';
+
+/** שעות בדיוק מלא (3.25): בהשוואת דוח מול מערכת עיגול לספרה אחת מסתיר את ההפרש */
+const exactHours = (n) => (num(n) < 0 ? '−' : '') + Math.abs(round2(num(n))).toLocaleString('en-US', { maximumFractionDigits: 2 });
+
+/** חיובים שקיימים במערכת בשעות אחרות: לא נקלטים ולא מתעדכנים בלי החלטה. changed — {rows,hours,was,sample} */
+function changedNotice(changed, overlap) {
+  if (!changed.rows || (overlap !== 'skip' && overlap !== 'update')) return null;
+  const x = changed.sample;
+  const what = `${changed.rows === 1 ? 'שורה אחת' : `${changed.rows} שורות`} עם שעות שונות ממה שכבר דווח: בקובץ ${exactHours(changed.hours)} שעות, ובמערכת ${exactHours(changed.was)}${
+    x ? ` (למשל ${x.person}, ${fmtDate(x.date)})` : ''}.`;
+  return notice(overlap === 'update' ? `${what} המערכת תתעדכן לפי הקובץ.` : `${what} הן לא ייקלטו. כדי לעדכן לפי הקובץ יש לבחור למטה "עדכן".`, 'warn');
+}
+
+function sheetsNotice(names) {
+  if (!names.length) return null;
+  return notice(`בקובץ יש ${names.length === 1 ? 'גיליון נוסף' : `${names.length} גיליונות נוספים`} עם שעות שלא ייקלטו עכשיו: ${names.slice(0, 4).map((n) => `"${n}"`).join(', ')}${names.length > 4 ? '…' : ''}. אפשר לבחור גיליון אחר, או "כל הגיליונות יחד" אם הוא מופיע ברשימה.`, 'warn');
+}
 
 /** מה לעשות בשורות שכבר דווחו — אותו שדה בדוח של עסקה אחת ובדוח מצרפי */
 function overlapField({ overlap, sourceKind, replaced, hint = null }) {
   const doc = sourceKind === 'invoice' ? ['חשבונות', 'דוחות שעות'] : ['דוחות שעות', 'חשבונות'];
   return [
     field('שורות שכבר דווחו בעבר', el('select', { class: 'select', dataset: { imp: 'overlap' } }, [
-      el('option', { value: 'skip', text: 'דלג עליהן (מומלץ)', selected: overlap === 'skip' ? 'selected' : null }),
+      el('option', { value: 'skip', text: 'קלוט רק חיובים חדשים (מומלץ)', selected: overlap === 'skip' ? 'selected' : null }),
+      el('option', { value: 'update', text: 'קלוט חדשים, ועדכן חיובים ששעותיהם השתנו', selected: overlap === 'update' ? 'selected' : null }),
       el('option', { value: 'replace', text: 'החלף את הדיווחים הקודמים של אותה תקופה', selected: overlap === 'replace' ? 'selected' : null }),
       el('option', { value: 'add', text: 'הוסף בכל זאת (ייספר פעמיים)', selected: overlap === 'add' ? 'selected' : null }),
     ]), hint, { note: true }),
@@ -429,7 +451,7 @@ function overlapField({ overlap, sourceKind, replaced, hint = null }) {
 
 export function renderProgressImportPreview({
   sheets, sheetIndex, headerRow, mapping, people, peopleAlloc, cumulative, sourceKind = 'import', teams,
-  res, plan, overlap = 'skip', knownPeriods = [], billedPeriods = [], peopleMatch = {}, sub = false, matter = null, dealName = '',
+  res, plan, overlap = 'skip', knownPeriods = [], billedPeriods = [], peopleMatch = {}, sub = false, otherSheets = [], matter = null, dealName = '',
 }) {
   const { records, unmatched, skipped, duplicates, dateRange, billPeriods } = res;
   const wrap = el('div', { class: 'import' });
@@ -457,6 +479,7 @@ export function renderProgressImportPreview({
     docBody.push(field('טבלה / גיליון', el('select', { class: 'select', dataset: { imp: 'sheet' } },
       sheets.map((s, i) => el('option', { value: String(i), text: s.rows ? `${s.name} · ${s.rows.length} שורות` : s.name, selected: i === sheetIndex ? 'selected' : null })))));
   }
+  docBody.push(sheetsNotice(otherSheets));
   docBody.push(el('div', { class: 'grid-3' }, [
     field('סוג המסמך', el('select', { class: 'select', dataset: { imp: 'sourceKind' } }, [
       el('option', { value: 'import', text: 'דוח שעות', selected: sourceKind === 'invoice' ? null : 'selected' }),
@@ -474,16 +497,17 @@ export function renderProgressImportPreview({
   // תקופת החיוב שזוהתה בדוח — זו הזהות שמונעת כפילות בין דוחות
   if (billPeriods.length) {
     docBody.push(knownPeriods.length
-      ? notice(`לתקופת חיוב ${knownPeriods.join(', ')} כבר יובא ${sourceKind === 'invoice' ? 'חשבון' : 'דוח שעות'}. שורות של מי שכבר דווח בה מזוהות ככפילות.`, 'over')
-      : notice(`זוהתה תקופת חיוב: ${billPeriods.join(', ')}. הזיהוי מול דוחות אחרים ייעשה לפיה.`));
+      ? notice(`לתקופת חיוב ${knownPeriods.join(', ')} כבר יובא ${sourceKind === 'invoice' ? 'חשבון' : 'דוח שעות'}. חיובים שכבר דווחו בה ידולגו, וחדשים ייקלטו.`, 'over')
+      : notice(`זוהתה תקופת חיוב: ${billPeriods.join(', ')}. `));
   }
   if (billedPeriods.length) docBody.push(notice(`לתקופת חיוב ${billedPeriods.join(', ')} כבר נקלט חשבון, והוא הקובע: שורות הדוח של אותם אנשים יישמרו ביומן ולא ייספרו.`));
   if (res.dateOrder === 'mdy') docBody.push(notice(US_DATES));
   // חפיפה בין דוחות — רלוונטי רק בדוח לתקופה
   if (!cumulative) {
+    docBody.push(changedNotice(res.charges.changed, overlap));
     docBody.push(...overlapField({
       overlap, sourceKind, replaced: plan.replaces.length,
-      hint: `זיהוי לפי שורת תקציב + ${billPeriods.length ? 'תקופת חיוב' : 'תאריך'} + שם. ${duplicates ? `זוהו ${duplicates} שורות שכבר דווחו.` : 'לא זוהתה חפיפה עם דיווחים קיימים.'}${
+      hint: `כל חיוב מושווה לפי שם, תאריך ושעות. ${duplicates ? `זוהו ${duplicates} שורות שכבר דווחו.` : 'לא זוהתה חפיפה עם דיווחים קיימים.'}${
         dateRange ? ` הדוח מכסה ${fmtDate(dateRange.from)} עד ${fmtDate(dateRange.to)}.` : ''}`,
     }));
   }
@@ -572,7 +596,7 @@ export function renderProgressImportPreview({
   // רק מה שבאמת ייקלט: שורה בלי שיוך לא נקלטת, וכפילות מדולגת במצב "דלג"
   const counted = plan.list;
   const totalHours = counted.reduce((s, r) => s + num(r.hours), 0);
-  const warnings = importWarnings(res).map((text) => notice(text, 'warn'));
+  const warnings = importWarnings(res, overlap).map((text) => notice(text, 'warn'));
   wrap.append(step(people.length ? 4 : 3, 'תצוגה מקדימה', {
     meta: `${counted.length} דיווחים · ${fmtU(totalHours, 'hours')} שעות ייקלטו`,
     aside: [
@@ -582,13 +606,13 @@ export function renderProgressImportPreview({
     ],
   }, records.length ? [...warnings, el('div', { class: 'tbl-scroll' }, el('table', { class: 'tbl tbl--compact' }, [
     el('thead', {}, el('tr', {}, [el('th', { text: 'תאריך' }), el('th', { text: 'עורך דין' }), el('th', { text: 'שעות' }), el('th', { text: 'הערה' })])),
-    el('tbody', {}, records.slice(0, 60).map((r) => el('tr', { class: (!r.lineId || (r.duplicate && overlap === 'skip')) ? 'row--dupe' : '' }, [
+    el('tbody', {}, records.slice(0, 60).map((r) => el('tr', { class: (!r.lineId || (r.duplicate && (overlap === 'skip' || overlap === 'update')) || (r.changed && overlap === 'skip')) ? 'row--dupe' : '' }, [
       el('td', { class: 'num', text: fmtDate(r.date) }),
       el('td', { text: r.person || '—' }),
       el('td', { class: 'num', text: fmtU(r.hours, 'hours') }),
-      el('td', { class: 'muted', text: r.note
-        || (!r.lineId ? 'לא שויך לשורה — לא ייקלט'
-          : r.duplicate ? `כבר דווחו ${fmtU(r.existingHours, 'hours')} שעות לתאריך הזה${overlap === 'skip' ? ' — ידולג' : ''}` : '') }),
+      el('td', { class: 'muted', text: [!r.lineId ? 'לא שויך לשורה — לא ייקלט'
+        : r.duplicate ? `כבר דווח${overlap === 'skip' || overlap === 'update' ? ' — ידולג' : ''}`
+          : r.changed ? `דווחו ${fmtU(r.existingHours, 'hours')} שעות${overlap === 'skip' ? ' — לא ייקלט' : overlap === 'update' ? ' — יעודכן' : ''}` : '', r.note].filter(Boolean).join(' · ') }),
     ]))),
   ]))] : [el('p', { class: 'muted', text: 'לא נמצאו שורות לקליטה — בדוק את מיפוי העמודות ואת שורת הכותרות.' })]));
   return wrap;
@@ -606,7 +630,7 @@ const MATTER_HOW = {
 
 export function renderMultiImportPreview({
   sheets, sheetIndex, header, mapping, matterMode, splitMode, parts, unassigned, deals,
-  cumulative, sourceKind = 'import', overlap = 'skip', message = '',
+  cumulative, sourceKind = 'import', overlap = 'skip', message = '', otherSheets = [],
 }) {
   const wrap = el('div', { class: 'import' });
   if (message) wrap.append(notice(message, 'warn'));
@@ -634,7 +658,13 @@ export function renderMultiImportPreview({
       el('option', { value: '1', text: 'סך מצטבר מתחילת העסקה', selected: cumulative ? 'selected' : null }),
     ])),
   ]));
+  docBody.push(sheetsNotice(otherSheets));
   const sum = (f) => parts.reduce((s, p) => s + (f(p.stats || {}) || 0), 0);
+  const live = parts.filter((p) => p.stats && !p.done);
+  const ofCharges = (slot, f = 'hours') => live.reduce((s, p) => s + num(p.stats.charges[slot][f]), 0);
+  if (!cumulative) {
+    docBody.push(changedNotice({ rows: ofCharges('changed', 'rows'), hours: ofCharges('changed'), was: ofCharges('changed', 'was'), sample: live.map((p) => p.stats.charges.changed.sample).find(Boolean) }, overlap));
+  }
   if (!cumulative) docBody.push(...overlapField({ overlap, sourceKind, replaced: sum((s) => s.replaced) }));
   if (parts.some((p) => p.stats?.dateOrder === 'mdy')) docBody.push(notice(US_DATES));
   if (unassigned.rows) {
@@ -647,6 +677,20 @@ export function renderMultiImportPreview({
   const missing = sum((s) => s.missing);
   const total = parts.reduce((s, p) => s + (p.done ? 0 : p.stats?.hours || 0), 0);
   const odd = parts.filter((p) => !p.done && p.stats?.warnings.length);
+  const byDeal = new Map();
+  for (const p of parts) if (p.stats && !p.done) byDeal.set(p.target, [...(byDeal.get(p.target) || []), p.label]);
+  const sharedDeals = [...byDeal].filter(([, l]) => l.length > 1).map(([id, l]) => `${l.map((x) => `"${x}"`).join(' + ')} ← ${deals.find((d) => d.id === id)?.name || ''}`);
+  /** לאן הלכה כל שעה בדוח — החלקים מסתכמים לסך הקובץ, ולכן שום דבר לא נעלם בלי שיוצג */
+  const hoursBalance = () => {
+    if (cumulative || parts.some((p) => p.done)) return null;
+    const all = parts.reduce((s, p) => s + p.hours, 0) + unassigned.hours;
+    const skips = overlap === 'skip' || overlap === 'update';
+    const bits = [
+      [total, 'ייקלטו'], [skips ? ofCharges('same') : 0, 'כבר דווחו'], [overlap === 'skip' ? ofCharges('changed') : 0, 'שונות ממה שדווח'],
+      [ofCharges('lost'), 'של מי שלא שויך'], [parts.reduce((s, p) => s + (p.stats ? 0 : p.hours), 0), 'בתיקים בלי עסקה או שדולגו'], [unassigned.hours, 'בלי תיק'],
+    ].filter(([h], i) => !i || round2(h)).map(([h, t]) => `${exactHours(h)} ${t}`);
+    return notice(`בקובץ ${exactHours(all)} שעות: ${bits.join(' · ')}.`);
+  };
   const tbody = parts.map((p) => {
     const st = p.stats;
     const how = MATTER_HOW[p.how];
@@ -672,7 +716,10 @@ export function renderMultiImportPreview({
       ]),
       el('td', { class: 'num', text: st ? fmtU(st.hours, 'hours') : '—' }),
       el('td', { class: 'muted', text: p.done ? 'נקלט' : !st ? (p.target === 'skip' ? 'לא ייקלט' : 'ממתין לשיוך')
-        : `${st.records} דיווחים${st.duplicates && overlap === 'skip' && !cumulative ? ` · ${st.duplicates} כבר דווחו` : ''}` }),
+        : [`${st.records} דיווחים`, ...(cumulative ? [] : [
+          st.duplicates && (overlap === 'skip' || overlap === 'update') ? `${st.duplicates} כבר דווחו` : '',
+          st.charges.changed.rows && (overlap === 'skip' || overlap === 'update') ? `${st.charges.changed.rows} בשעות שונות` : '',
+        ])].filter(Boolean).join(' · ') }),
     ]);
   });
   wrap.append(step(2, 'התיקים שבדוח', {
@@ -687,6 +734,8 @@ export function renderMultiImportPreview({
       el('thead', {}, el('tr', {}, ['תיק בדוח', 'שורות', 'שעות בדוח', 'עסקה במערכת', 'אנשים', 'שעות לקליטה', 'מצב'].map((t) => el('th', { text: t })))),
       el('tbody', {}, tbody),
     ])),
+    hoursBalance(),
+    sharedDeals.length ? notice(`כמה תיקים מהדוח נקלטים לאותה עסקה: ${sharedDeals.join(' · ')}. אם אחד מהם שייך לעסקה אחרת, יש לשנות אותו בטבלה.`, 'warn') : null,
     ...odd.slice(0, 4).map((p) => notice(`תיק "${p.label}": ${p.stats.warnings.join(' ')}`, 'warn')),
     odd.length > 4 ? notice(`ב-${odd.length - 4} תיקים נוספים יש הערות דומות. הן מופיעות במסך "שיוך" של כל תיק.`, 'warn') : null,
     el('label', { class: 'inline-check' }, [
@@ -698,13 +747,13 @@ export function renderMultiImportPreview({
 }
 
 /** טופס קצר להקמת עסקה לתיק שהופיע בדוח המצרפי ואינו קיים במערכת */
-export function renderMatterDealForm({ label, name, code }) {
+export function renderMatterDealForm({ label, name, code, client = '' }) {
   return el('form', { class: 'modal-form', id: 'matter-deal-form' }, [
     el('p', { class: 'modal-text', text: `בדוח: "${label}". העסקה מוקמת מיד עם צוותי ברירת המחדל, והאנשים שבדוח משויכים לשורות לפי הדרגה/התעריף — אפשר לתקן ב"שיוך".` }),
     field('שם העסקה', el('input', { class: 'input', name: 'name', value: name || '', required: 'required' })),
     el('div', { class: 'grid-2' }, [
       field('מספר תיק', el('input', { class: 'input', name: 'code', value: code || '' })),
-      field('לקוח', el('input', { class: 'input', name: 'client', value: '' })),
+      field('לקוח', el('input', { class: 'input', name: 'client', value: client })),
     ]),
   ]);
 }

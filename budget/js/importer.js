@@ -3,7 +3,7 @@
 
 import {
   num, uid, round2, normalizeSplits, allocateHours, todayISO, monthEndISO, stripBidi, normText as norm,
-  personKey, personDisplay, isTotalsLabel,
+  personKey, personDisplay, isTotalsLabel, personCandidates, localISO,
 } from './model.js';
 
 /* ============================================================
@@ -55,13 +55,14 @@ function headerScore(v, field) {
 /** מאתר את שורת הכותרות: השורה עם הכי הרבה התאמות למילות מפתח */
 export function detectHeaderRow(rows, limit = 12, fields = TARGET_FIELDS) {
   let best = { index: -1, score: 0 };
-  for (let i = 0; i < Math.min(rows.length, limit); i++) {
+  // שער ארוך מעל הטבלה: ממשיכים לחפש רק כשבתחילת הקובץ לא נמצאה כותרת של ממש
+  for (let i = 0; i < Math.min(rows.length, best.score >= 3 ? limit : Math.max(limit, 40)); i++) {
     let score = 0;
     for (const cell of rows[i] || []) {
       const v = norm(cell);
       if (v && fields.some((f) => headerScore(v, f) > 0)) score += 1;
     }
-    if (score > best.score) best = { index: i, score };
+    if (score > best.score && (i < limit || score >= 4)) best = { index: i, score };
   }
   return best.score >= 2 ? best.index : (rows.length ? 0 : -1);
 }
@@ -217,12 +218,140 @@ function groupHeaderOf(row, mapping) {
   if (!texts.some((t) => /[A-Za-z֐-׿0-9]{2,}/.test(t))) return null;
   if (texts.some((t) => isTotalsLabel(t) || /^סיכום(\s|:|$)/.test(norm(t)))) return null;
   const strong = texts.some((t) => MATTER_RE.test(t.replace(/["'׳״]/g, '')));
-  // טקסט בודד בעמודת התיאור הוא המשך תיאור ולא כותרת תיק
-  if (!strong && filled.length === 1 && filled[0] === mapping.description) return null;
+  // טקסט בודד בעמודת התיאור הוא המשך תיאור ולא כותרת תיק — אלא אם הוא נפתח ב"תיק"
+  if (filled.length === 1 && filled[0] === mapping.description && !(strong && MATTER_PREFIX_RE.test(texts[0]))) return null;
   let label = texts.join(' ').replace(/\s+/g, ' ').trim();
   const stripped = label.replace(MATTER_PREFIX_RE, '').trim();
   if (stripped.length >= 2) label = stripped;
   return { label, strong };
+}
+
+const CLIENT_HEAD_RE = /^(מספר |מס\.? ?|שם |קוד )?ה?לקוח( מספר| מס| שם)?$|^client( ?(name|no\.?|number|id|code))?$/;
+const MATTER_NO_RE = /^(מספר|מס|קוד)\.? |( no\.?| number| id| code)$/;
+
+/** העמודות שמשלימות את עמודת התיק: הלקוח, ומספר/שם התיק כשהם בעמודות נפרדות */
+function matterColumns(header, mapping) {
+  const heads = (header || []).map((c) => norm(c));
+  const field = TARGET_FIELDS.find((f) => f.id === 'matter');
+  const taken = new Set(Object.values(mapping));
+  const other = heads.findIndex((h, i) => h && !taken.has(i) && headerScore(h, field) >= 60 && !CLIENT_HEAD_RE.test(h));
+  return {
+    client: heads.findIndex((h, i) => i !== mapping.matter && CLIENT_HEAD_RE.test(h)),
+    other,
+    otherIsNumber: other >= 0 && MATTER_NO_RE.test(heads[other]) && !MATTER_NO_RE.test(heads[mapping.matter] || ''),
+  };
+}
+
+/**
+ * קיבוץ לפי עמודת תיק. מספר תיק שרץ מחדש אצל כל לקוח ("1" אצל שני לקוחות), או שם תיק כללי עם כמה
+ * מספרים ("שוטף"), הם תיקים שונים — בלי ההפרדה השעות של לקוח אחד נכנסות לעסקה של אחר.
+ */
+function groupByColumn(body, header, mapping, hoursOf) {
+  const cols = matterColumns(header, mapping);
+  const at = (r, c) => (c >= 0 ? cellText(r[c]) : '');
+  const splitter = (r) => [at(r, cols.client), cols.otherIsNumber ? at(r, cols.other) : ''].map(matterKey);
+  const variants = new Map();   // מפתח תיק → הלקוחות/המספרים שהופיעו איתו
+  for (const r of body) {
+    const key = matterKey(cellText(r[mapping.matter]));
+    const s = splitter(r).join('|');
+    if (key && s.replace('|', '')) (variants.get(key) || variants.set(key, new Set()).get(key)).add(s);
+  }
+  const groups = new Map();
+  for (const r of body) {
+    const raw = cellText(r[mapping.matter]);
+    const base = matterKey(raw);
+    if (!base) continue;
+    const clash = (variants.get(base)?.size || 0) > 1;
+    const key = clash ? [...splitter(r), base].filter(Boolean).join(' ') : base;
+    let g = groups.get(key);
+    if (!g) {
+      const client = at(r, cols.client), other = at(r, cols.other);
+      const named = other && matterKey(other) !== base ? (cols.otherIsNumber ? `${other} — ${raw}` : `${raw} — ${other}`) : raw;
+      g = {
+        key, raw, clash, client, title: named, name: cols.otherIsNumber ? raw : other, label: clash && client ? `${client} · ${named}` : named, rows: [], hours: 0,
+        // הזיכרון כולל את הלקוח כשהוא ידוע, כדי שתיק "1" של לקוח אחד לא ייזכר כתיק "1" של אחר
+        memKey: client && !clash ? `${matterKey(client)} ${base}` : key,
+      };
+      groups.set(key, g);
+    }
+    g.rows.push(r);
+    g.hours = round2(g.hours + hoursOf(r));
+  }
+  return groups;
+}
+
+/**
+ * העסקה של קבוצה מהדוח: שיוך קודם (עם הלקוח ואז בלעדיו) → לפי ערך עמודת התיק → לפי מספר ושם יחד.
+ * @returns {{dealId:string, how:string}|null}
+ */
+export function matchGroupToDeal(g, deals, memory = {}) {
+  const has = (id) => id && deals.some((d) => d.id === id);
+  if (has(memory[g.memKey])) return { dealId: memory[g.memKey], how: 'memory' };
+  if (g.clash) return g.name ? matchMatterToDeal(g.name, deals, {}) : null;
+  // מספר קצר חוזר אצל לקוחות שונים: לא מספיק לבדו כשהלקוח שבדוח אינו הלקוח של העסקה
+  const fits = (hit) => {
+    if (!hit || !g.client || matterKey(g.raw).length > 3) return hit;
+    const [mine, theirs] = [matterKey(g.client), matterKey(deals.find((d) => d.id === hit.dealId)?.client)];
+    return !theirs || mine.includes(theirs) || theirs.includes(mine) ? hit : null;
+  };
+  return fits(matchMatterToDeal(g.raw || g.label, deals, memory)) || fits(matchMatterToDeal(g.label, deals, {}));
+}
+
+/** תא שמוזג לאורך כמה שורות (תיק, שם, תאריך) שייך לכולן; אקסל שומר את הערך רק בראשונה. מספרים לא מוכפלים */
+export function fillMergedCells(sheets) {
+  for (const sheet of sheets || []) {
+    for (const { r1, r2, c } of sheet.merges || []) {
+      const v = sheet.rows[r1]?.[c];
+      if (typeof v !== 'string' || !v.trim()) continue;
+      for (let r = r1 + 1; r <= r2 && r < sheet.rows.length; r++) {
+        const row = sheet.rows[r];
+        // שורה ריקה לגמרי נשארת ריקה
+        if (row?.some((x) => x !== null && x !== '') && (row[c] === null || row[c] === undefined)) row[c] = v;
+      }
+    }
+  }
+  return sheets;
+}
+
+/** הגיליונות שנראים כמו דוח שעות: יש בהם עמודת שעות, עמודת שם ושורות עם שעות */
+export function hourSheets(sheets) {
+  return (sheets || []).map((sheet, index) => {
+    const headerRow = Math.max(0, detectHeaderRow(sheet.rows));
+    const mapping = guessMapping(sheet.rows[headerRow] || []);
+    if (mapping.hours === undefined || mapping.personName === undefined) return null;
+    const body = sheetBody(sheet.rows, headerRow, mapping);
+    return body.some((r) => num(r[mapping.hours])) ? { index, sheet, headerRow, mapping, body } : null;
+  }).filter(Boolean);
+}
+
+/**
+ * גיליון מאוחד מכל הגיליונות שבנויים כמו `index` (גיליון לכל תיק, או לכל חודש). כשאין בהם ציון תיק,
+ * שם הגיליון (או הכותרת "תיק: …" שמעל הטבלה) הוא התיק. גיליון שכל שורותיו מופיעות באחרים (ריכוז) לא נספר שוב.
+ * @returns {{name, rows, combined:true}|null}
+ */
+export function combineSheets(sheets, index) {
+  const all = hourSheets(sheets);
+  const main = all.find((s) => s.index === index);
+  if (!main) return null;
+  const sig = (r) => (r || []).map((c) => norm(c)).join('|').replace(/\|+$/, '');
+  const head = main.sheet.rows[main.headerRow] || [];
+  let list = all.filter((s) => sig(s.sheet.rows[s.headerRow]) === sig(head));
+  for (const s of [...list].reverse()) {
+    const rest = new Set(list.filter((x) => x !== s).flatMap((x) => x.body.map(sig)));
+    if (s.body.length > 1 && s.body.every((r) => rest.has(sig(r)))) list = list.filter((x) => x !== s);
+  }
+  if (list.length < 2) return null;
+  const inner = main.mapping.matter !== undefined
+    || list.some((s) => s.body.some((r) => groupHeaderOf(r, s.mapping)?.strong));
+  const width = Math.max(...list.flatMap((s) => s.body.map((r) => r.length)), head.length);
+  const pad = (r, last) => [...Array.from({ length: width }, (_, i) => r[i] ?? null), last];
+  const title = (s) => s.sheet.rows.slice(0, s.headerRow).map((r) => groupHeaderOf(r, s.mapping)).filter((h) => h?.strong).pop()?.label || s.sheet.name;
+  return {
+    name: `כל הגיליונות יחד (${list.length})`, combined: true, members: list.map((s) => s.index),
+    rows: [pad(head, inner ? 'גיליון' : 'גיליון / תיק'), ...list.flatMap((s) => s.body.map((r) => (
+      // כותרת-ביניים נשארת שורה קצרה, כדי שתזוהה ככזו
+      inner && groupHeaderOf(r, s.mapping) ? pad(r, null) : pad(r, inner ? s.sheet.name : title(s)))))],
+  };
 }
 
 /**
@@ -239,19 +368,20 @@ export function splitByMatter(rows, headerRow, mapping, mode = 'auto') {
   const hoursOf = (r) => (mapping.hours === undefined ? 0 : num(r[mapping.hours]));
   const push = (label, row) => {
     const key = matterKey(label);
-    if (!key) { if (hoursOf(row) > 0) { unassigned.rows += 1; unassigned.hours = round2(unassigned.hours + hoursOf(row)); } return; }
-    const g = groups.get(key) || { key, label: String(label).trim(), rows: [], hours: 0 };
+    if (!key) { if (hoursOf(row)) { unassigned.rows += 1; unassigned.hours = round2(unassigned.hours + hoursOf(row)); } return; }
+    const g = groups.get(key) || { key, memKey: key, label: String(label).trim(), raw: '', client: '', name: '', clash: false, rows: [], hours: 0 };
     g.rows.push(row);
     g.hours = round2(g.hours + hoursOf(row));
     groups.set(key, g);
   };
-  const done = (m) => ({ mode: groups.size ? m : 'none', groups: [...groups.values()].filter((g) => g.hours > 0 || g.rows.length), unassigned });
+  const done = (m) => ({ mode: groups.size ? m : 'none', groups: [...groups.values()].filter((g) => g.rows.length), unassigned });
 
   const body = sheetBody(rows, headerRow, mapping);
   const hasColumn = mapping.matter !== undefined && body.some((r) => cellText(r[mapping.matter]));
   if (mode === 'column' || (mode === 'auto' && hasColumn)) {
     if (mapping.matter === undefined) return done('none');
-    for (const r of body) push(cellText(r[mapping.matter]), r);
+    for (const r of body) if (!matterKey(cellText(r[mapping.matter]))) push('', r);
+    for (const [k, g] of groupByColumn(body, rows[headerRow], mapping, hoursOf)) groups.set(k, g);
     return done('column');
   }
 
@@ -267,9 +397,9 @@ export function splitByMatter(rows, headerRow, mapping, mode = 'auto') {
   body.forEach((r, i) => {
     const h = cands[i];
     if (h && (h.strong || !anyStrong)) { current = h.label; return; }
-    if (hoursOf(r) > 0 || (mapping.personName !== undefined && cellText(r[mapping.personName]))) push(current, r);
+    if (hoursOf(r) || (mapping.personName !== undefined && cellText(r[mapping.personName]))) push(current, r);
   });
-  for (const [k, g] of groups) if (!(g.hours > 0)) groups.delete(k);
+  for (const [k, g] of groups) if (!g.rows.some((r) => hoursOf(r))) groups.delete(k);
   return done('header');
 }
 
@@ -291,8 +421,14 @@ export function matchMatterToDeal(label, deals, memory = {}) {
   const tight = (v) => matterKey(v).replace(/\s+/g, '');
   const pick = (list, how) => (list.length === 1 ? { dealId: list[0].id, how } : null);
   const bare = String(label).replace(MATTER_PREFIX_RE, '').trim() || String(label);
-  const fileCode = tight(parseMatterLabel(bare).code);
-  const whole = pick(deals.filter((d) => { const c = tight(d.code); return !!c && (c === fileCode || c === tight(bare)); }), 'code');
+  // "12-3" ו-"1-23" הם תיקים שונים: בלי המפרידים משווים רק כשקבוצות הספרות זהות, או כשבאחד מהם אין מפרידים
+  const digits = (v) => (matterKey(v).match(/\d+/g) || []);
+  const sameCode = (a, b) => {
+    if (!tight(a) || tight(a) !== tight(b)) return false;
+    const [x, y] = [digits(a), digits(b)];
+    return x.length < 2 || y.length < 2 || x.join('|') === y.join('|');
+  };
+  const whole = pick(deals.filter((d) => sameCode(d.code, parseMatterLabel(bare).code) || sameCode(d.code, bare)), 'code');
   if (whole) return whole;
   // הקוד מופיע בתוך טקסט ארוך יותר — כרצף מילים שלם; כמה קודים כאלה → הארוך ביותר הוא המדויק
   const words = key.split(' ');
@@ -307,7 +443,9 @@ export function matchMatterToDeal(label, deals, memory = {}) {
   return pick(deals.filter((d) => {
     const n = matterKey(d.name);
     if (n.length < 3) return false;
-    return key.includes(n) || (key.length >= 4 && n.includes(key)) || (namePart.length >= 4 && (n.includes(namePart) || namePart.includes(n)));
+    // מילים שלמות: עסקה בשם "רון" אינה תיק "אהרון"
+    const within = (whole, part) => hasSequence(whole.split(' '), part.split(' '));
+    return within(key, n) || (key.length >= 4 && within(n, key)) || (namePart.length >= 4 && (within(n, namePart) || within(namePart, n)));
   }), 'name');
 }
 
@@ -473,6 +611,113 @@ export function toISODate(v, order = 'dmy') {
   return year && day ? isoOf(yearOf(year), months[0], Number(day)) : '';
 }
 
+/* ============================================================
+   מה כבר דווח — השוואה ברמת החיוב הבודד
+   ============================================================ */
+
+const sameHours = (a, b) => Math.abs(a - b) < 0.011;
+const totalOf = (list) => round2(list.reduce((sum, x) => sum + x.hours, 0));
+
+/**
+ * זהות אחת לכל הכתיבים של אותו אדם: לפי ספריית האנשים, ואם אינו שם — לפי התאמה יחידה
+ * בין השמות המוכרים ("ד. כהן" ↔ "דנה כהן"). בלי זה כתיב אחר בדוח הבא נספר כאדם נוסף.
+ */
+export function identityAmong(names, who = personKey) {
+  const keys = [...new Set((names || []).map(personKey).filter(Boolean))].sort((a, b) => b.length - a.length);
+  const ids = new Map();
+  for (const k of keys) {
+    const own = who(k);
+    const near = own === k ? [...new Set(personCandidates(k, keys.filter((x) => x !== k)).map((c) => ids.get(c) || who(c)))] : [];
+    ids.set(k, near.length === 1 ? near[0] : own);
+  }
+  return (name) => ids.get(personKey(name)) || who(name);
+}
+
+/** הדיווחים הקיימים כחיובים: חלוקה בין צוותים (allocGroupId) היא חיוב אחד */
+function reportedCharges(existing, idOf) {
+  const map = new Map();
+  for (const p of existing) {
+    const gid = p.allocGroupId || p.id;
+    const c = map.get(gid) || {
+      ids: [], hours: 0, person: idOf(p.person), date: p.date || '', billPeriod: p.billPeriod || '', cumulative: !!p.cumulative,
+      // רשומה ישנה שלא נשמר בה אם היה תאריך: הראשון בחודש החיוב הוא השלמה
+      noDate: p.noDate ?? (!!p.billPeriod && p.date === `${p.billPeriod}-01`),
+      // …ובלי חודש חיוב, יום הקליטה הוא השלמה אפשרית (נבדק רק מול שורה שגם בה אין תאריך)
+      maybeNoDate: p.noDate ?? (!p.billPeriod && !!p.createdAt && p.date === localISO(new Date(p.createdAt))),
+    };
+    c.ids.push(p.id);
+    c.hours = round2(c.hours + num(p.hours));
+    map.set(gid, c);
+  }
+  return [...map.values()];
+}
+
+/**
+ * מסווג כל חיוב בדוח מול מה שכבר דווח: 'new' · 'same' (כבר קיים) · 'changed' (קיים, בשעות אחרות).
+ * כל חיוב קיים "מכסה" חיוב אחד בלבד בדוח, ולכן חיוב נוסף לאותו אדם באותו יום הוא חדש ולא כפילות,
+ * גם כשהשעות זהות. שורת התקציב אינה חלק מהזהות: מי שעבר צוות לא נספר שוב.
+ * מה שאי אפשר להכריע בו (חלק מהשעות של אותו יום השתנו) מסומן 'changed' ולא נקלט בלי החלטה.
+ * @returns {Array} החיובים הקיימים שלא נמצאו בדוח
+ */
+function classifyCharges(items, charges) {
+  const byPerson = new Map();
+  const bucket = (id) => byPerson.get(id) || byPerson.set(id, { news: [], olds: [] }).get(id);
+  for (const n of items) { n.status = ''; n.match = []; bucket(n.id).news.push(n); }
+  for (const c of charges) bucket(c.person).olds.push(c);
+  const left = [];
+
+  for (const { news, olds } of byPerson.values()) {
+    if (!news.length || !olds.length) { left.push(...olds); continue; }
+    const open = new Set(olds);
+    const todo = () => news.filter((n) => !n.status);
+    const settle = (ns, os) => {
+      const status = sameHours(totalOf(ns), totalOf(os)) ? 'same' : 'changed';
+      const ids = os.flatMap((c) => c.ids);
+      for (const n of ns) { n.status = status; n.match = ids; n.was = totalOf(os); }
+      for (const c of os) open.delete(c);
+    };
+    // חיוב מחויב פעם אחת: שתי תקופות חיוב ידועות ושונות = שני חיובים
+    const periodsFit = (n, c) => !n.billPeriod || !c.billPeriod || n.billPeriod === c.billPeriod;
+
+    // דוח מצטבר קודם כיסה את כל מה שעד התאריך שלו
+    const covered = olds.filter((c) => c.cumulative);
+    const until = covered.reduce((m, c) => (c.date > m ? c.date : m), '');
+    for (const c of covered) open.delete(c);
+    if (until) for (const n of news) if (n.date <= until) { n.status = 'same'; n.match = covered.flatMap((c) => c.ids); n.was = totalOf(covered); }
+
+    // 1) אותו יום ואותן שעות, אחד מול אחד. קודם מי שגם תקופת החיוב שלו זהה
+    for (const strict of [true, false]) {
+      for (const n of todo()) {
+        const hit = [...open].find((c) => sameHours(n.hours, c.hours) && (strict ? n.billPeriod === c.billPeriod : periodsFit(n, c))
+          && (n.noDate ? (n.billPeriod ? c.billPeriod === n.billPeriod : !c.billPeriod && (c.noDate || c.maybeNoDate)) : !c.noDate && c.date === n.date));
+        if (hit) settle([n], [hit]);
+      }
+    }
+    // 2) אותו יום, שעות אחרות: שורה שתוקנה, או שורות שאוחדו/פוצלו (הסך זהה)
+    for (const date of new Set(todo().filter((n) => !n.noDate).map((n) => n.date))) {
+      const os = [...open].filter((c) => !c.noDate && c.date === date);
+      const ns = todo().filter((n) => !n.noDate && n.date === date && os.some((c) => periodsFit(n, c)));
+      const mine = os.filter((c) => ns.some((n) => periodsFit(n, c)));
+      if (ns.length && mine.length) settle(ns, mine);
+    }
+    // 3) אחד הדוחות מסכם חודש בשורה אחת והשני מפורט לימים
+    const monthOf = (x) => x.billPeriod || (x.noDate ? '' : x.date.slice(0, 7));
+    for (const month of new Set(todo().map(monthOf))) {
+      const ns = todo().filter((n) => monthOf(n) === month);
+      const os = [...open].filter((c) => monthOf(c) === month);
+      const summary = os.filter((c) => c.noDate);
+      if (summary.length) settle(ns, summary);
+      else if (os.length && ns.some((n) => n.noDate)) settle(ns, os);
+    }
+    // 4) דוח קודם בלי תאריך ובלי תקופה: אי אפשר לדעת מה הוא מכסה
+    const vague = [...open].filter((c) => c.noDate && !c.billPeriod);
+    if (vague.length && todo().length) settle(todo(), vague);
+    left.push(...open);
+  }
+  for (const n of items) n.status ||= 'new';
+  return left;
+}
+
 /**
  * ממיר שורות דוח שעות לעדכוני ביצוע (מעקב ידני).
  * `resolve` מחזיר **אלוקציה**: מערך יעדים עם אחוזים ([{teamId,lineId,roleId,pct}]),
@@ -481,15 +726,18 @@ export function toISODate(v, order = 'dmy') {
  * לשנות את האלוקציה בדיעבד.
  * @param opts { dealId, resolve(person, roleName) → [{teamId,lineId,roleId,pct}] | {teamId,lineId,roleId} | null,
  *               cumulative: boolean, fileName, batchId, defaultDate, existing, source,
+ *               siblings: שורות של כל התיקים בקובץ שנקלטים לאותה עסקה (כולל אלה) — מושוות יחד, כדי שחיוב קיים אחד לא יכסה שניים,
  *               currentFor(lineId, person) → מה שכבר נספר מקבצים · manualFor(lineId, person) → הזנות ידניות שהדוח יחליף,
- *               who(name) → זהות האדם (personIdentity) }
+ *               elsewhere(lineIds, person) → מה שכבר נספר לאדם מקבצים בשורות אחרות,
+ *               who(name) → זהות האדם (identityAmong) }
  * @returns {{records, skipped, unmatched, billPeriods, duplicates, dateRange,
+ *            charges:{same,changed,fresh,lost,nameless,total — כל אחד {rows,hours}; changed.was}, absent:{rows,hours},
  *            dateOrder:'dmy'|'mdy', badDates:{count,sample,date}, badPeriods:{count,sample}, longDays:Array<{person,date,hours}>}}
  */
 export function rowsToProgress(rows, mapping, opts) {
   const {
-    dealId, resolve, cumulative = false, currentFor = () => 0, manualFor = () => 0, who = personKey,
-    fileName = '', batchId = '', defaultDate = '', existing = [], source = 'import', orderRows = rows,
+    dealId, resolve, cumulative = false, currentFor = () => 0, manualFor = () => 0, elsewhere = () => 0, who = personKey,
+    fileName = '', batchId = '', defaultDate = '', existing = [], source = 'import', orderRows = rows, siblings = null,
   } = opts;
   const pick = (row, field) => (mapping[field] === undefined ? null : row[mapping[field]]);
   const orderOf = (field) => (mapping[field] === undefined ? 'dmy' : detectDateOrder((orderRows || []).map((r) => r?.[mapping[field]])));
@@ -504,49 +752,66 @@ export function rowsToProgress(rows, mapping, opts) {
   const totals = new Map();   // זהות האדם → סך שעות בקובץ (למצב מצטבר)
   let skipped = 0;
 
-  // מה שכבר דווח, לפי שורה+תאריך+אדם — לזיהוי חפיפה בין דוחות
-  const reported = new Map();
-  for (const p of existing) {
-    const k = progressKey(p, who);
-    const cur = reported.get(k) || { hours: 0, count: 0 };
-    cur.hours = round2(cur.hours + num(p.hours));
-    cur.count += 1;
-    reported.set(k, cur);
-  }
-
-  const markDuplicate = (rec) => {
-    const prev = reported.get(progressKey(rec, who));
-    rec.duplicate = !!prev;
-    rec.existingHours = prev ? prev.hours : 0;
-    return rec;
+  /** שורה בדוח → חיוב, או null כשאין בה שעות או שהיא שורת סיכום */
+  const readRow = (row) => {
+    const hours = row?.length ? num(pick(row, 'hours')) : 0;
+    const person = String(row?.length ? pick(row, 'personName') ?? '' : '').trim();
+    // "סך הכל שעות" בעמודת השם — סיכום, לא עובד. קליטה שלו מכפילה את הדוח
+    if (!hours || isTotalsLabel(person)) return null;
+    const billCell = pick(row, 'billDate');
+    const billPeriod = billPeriodOf(billCell, billOrder);
+    const dateCell = pick(row, 'date');
+    const workDate = toISODate(dateCell, dateOrder);
+    return {
+      row, person, id: who(person), hours: round2(hours), billCell, billPeriod, dateCell, workDate, noDate: !workDate,
+      date: workDate || (billPeriod ? `${billPeriod}-01` : '') || fallbackDate,
+    };
   };
 
+  const items = [];
+  const own = new Map();
   for (const row of rows || []) {
     if (!row || !row.length) continue;
-    const hours = num(pick(row, 'hours'));
-    if (!hours) { skipped++; continue; }
-    const person = String(pick(row, 'personName') ?? '').trim();
-    // "סך הכל שעות" בעמודת השם — סיכום, לא עובד. קליטה שלו מכפילה את הדוח
-    if (isTotalsLabel(person)) { skipped++; continue; }
+    const item = readRow(row);
+    if (!item) { skipped++; continue; }
+    items.push(item);
+    own.set(row, item);
+  }
+  let absentCharges = [];
+  if (!cumulative) {
+    const all = siblings ? siblings.map((r) => own.get(r) || readRow(r)).filter(Boolean) : items;
+    const left = classifyCharges(all, reportedCharges(existing, who));
+    // דיווחים קודמים של אותם אנשים, בתוך טווח הימים של הקובץ, שאינם מופיעים בו
+    const dated = all.filter((n) => !n.noDate).map((n) => n.date).sort();
+    const people = new Set(items.map((n) => n.id));
+    const periods = new Set(all.map((n) => n.billPeriod).filter(Boolean));
+    absentCharges = left.filter((c) => people.has(c.person) && !c.noDate && dated.length && c.date >= dated[0] && c.date <= dated[dated.length - 1]
+      && (!c.billPeriod || !periods.size || periods.has(c.billPeriod)));
+  }
+  const tally = () => ({ rows: 0, hours: 0 });
+  const charges = { total: tally(), fresh: tally(), same: tally(), changed: { ...tally(), was: 0 }, lost: tally(), nameless: tally() };
+  const count = (slot, hours) => { charges[slot].rows += 1; charges[slot].hours = round2(charges[slot].hours + hours); };
+  const clusters = new Set();
+
+  for (const item of items) {
+    const { row, person, hours, date, workDate, billPeriod, billCell, dateCell } = item;
     const roleName = String(pick(row, 'roleName') ?? '').trim();
     const targets = asSplits(resolve ? resolve(person, roleName) : null);
     if (!targets.length) unmatched.add(person || roleName || '(ללא שם)');
-    const billCell = pick(row, 'billDate');
-    const billPeriod = billPeriodOf(billCell, billOrder);
     if (!billPeriod && String(billCell ?? '').trim()) { badPeriods.count += 1; badPeriods.sample ||= String(billCell).trim(); }
-    const dateCell = pick(row, 'date');
-    const workDate = toISODate(dateCell, dateOrder);
-    const date = workDate || (billPeriod ? `${billPeriod}-01` : '') || fallbackDate;
     if (!workDate && String(dateCell ?? '').trim()) { badDates.count += 1; if (!badDates.sample) { badDates.sample = String(dateCell).trim(); badDates.date = date; } }
     if (workDate) {
-      const k = `${who(person)}|${workDate}`;
+      const k = `${item.id}|${workDate}`;
       const day = byDay.get(k) || { person, date: workDate, hours: 0 };
       day.hours = round2(day.hours + hours);
       byDay.set(k, day);
     }
+    count('total', hours);
+    if (!looksLikePerson(person)) count('nameless', hours);
 
     if (cumulative) {
-      const key = who(person) || `~${person}`;
+      if (!targets.length) count('lost', hours);
+      const key = item.id || `~${person}`;
       const cur = totals.get(key) || { hours: 0, date, targets, person };
       cur.hours += hours;
       if (targets.length) cur.targets = targets;
@@ -555,29 +820,38 @@ export function rowsToProgress(rows, mapping, opts) {
       continue;
     }
 
+    // כל שורה נספרת בדיוק באחת הקבוצות, ולכן הן מסתכמות לסך הדוח
+    count(item.status === 'same' ? 'same' : !targets.length ? 'lost' : item.status === 'changed' ? 'changed' : 'fresh', hours);
+    if (item.status === 'changed' && targets.length && !clusters.has(item.match.join())) {
+      clusters.add(item.match.join());
+      charges.changed.was = round2(charges.changed.was + item.was);
+      charges.changed.sample ||= { person, date, hours, was: item.was };
+    }
+
     const base = {
-      dealId, person, date, source, fileName, batchId, billPeriod,
+      dealId, person, date, source, fileName, batchId, billPeriod, noDate: item.noDate,
       // תקופת החיוב היא גם התקופה שהרשומה "מכסה" — כך דיווח ידני באותו חודש מוחלף
       periodFrom: billPeriod ? `${billPeriod}-01` : date,
       periodTo: billPeriod ? monthEndISO(billPeriod) : date,
-      sourceHours: round2(hours),
+      sourceHours: hours,
+      duplicate: item.status === 'same', changed: item.status === 'changed', existingHours: item.was || 0, matchIds: item.match || [],
     };
     if (!targets.length) {
-      out.push(markDuplicate({
+      out.push({
         ...base, teamId: '', lineId: '', roleId: '', hours, allocGroupId: '', allocPct: 100,
         note: roleName ? `דרגה בדוח: ${roleName}` : '',
-      }));
+      });
       continue;
     }
     const groupId = uid('alc');
     const parts = allocateHours(hours, targets.map((t) => t.pct));
     targets.forEach((t, i) => {
       if (!parts[i]) return;
-      out.push(markDuplicate({
+      out.push({
         ...base, teamId: t.teamId || '', lineId: t.lineId || '', roleId: t.roleId || '',
         hours: parts[i], allocGroupId: groupId, allocPct: t.pct,
-        note: targets.length > 1 ? `אלוקציה ${t.pct}% מתוך ${round2(hours)} שעות` : '',
-      }));
+        note: targets.length > 1 ? `אלוקציה ${t.pct}% מתוך ${hours} שעות` : '',
+      });
     });
   }
 
@@ -587,7 +861,9 @@ export function rowsToProgress(rows, mapping, opts) {
       const targets = rec.targets || [];
       if (!targets.length) { skipped++; continue; }
       const groupId = uid('alc');
-      const parts = allocateHours(rec.hours, targets.map((t) => t.pct));
+      // שעות שכבר נספרו לאדם בשורה אחרת (עבר צוות) הן חלק מהסך המצטבר שלו
+      const elsewhereHours = num(elsewhere(targets.map((t) => t.lineId), rec.person));
+      const parts = allocateHours(round2(rec.hours - elsewhereHours), targets.map((t) => t.pct));
       targets.forEach((t, i) => {
         // מה שכבר דווח **לאותו אדם** באותה שורה — שורת דרגה יכולה להכיל כמה אנשים
         const already = num(currentFor(t.lineId, rec.person));
@@ -608,7 +884,7 @@ export function rowsToProgress(rows, mapping, opts) {
   const periods = [...new Set(out.map((r) => r.billPeriod).filter(Boolean))].sort();
   return {
     records: out, skipped, unmatched: [...unmatched], billPeriods: periods,
-    duplicates: out.filter((r) => r.duplicate).length,
+    duplicates: charges.same.rows, charges, absent: { rows: absentCharges.length, hours: totalOf(absentCharges) },
     dateOrder, badDates, badPeriods,
     longDays: daily ? [...byDay.values()].filter((d) => d.hours > 24) : [],
     dateRange: out.length
@@ -623,12 +899,6 @@ export function asSplits(target) {
   const list = Array.isArray(target) ? target : [{ ...target, pct: 100 }];
   return normalizeSplits(list);
 }
-
-/**
- * מפתח זהות של דיווח. כשיש **תקופת חיוב** היא הזהות (כך שדוחות שונים לאותה תקופת
- * חיוב לא ייספרו פעמיים גם אם תאריכי הביצוע שונים); אחרת — תאריך הביצוע.
- */
-export const progressKey = (p, who = personKey) => `${p.lineId || ''}|${p.billPeriod || p.date || ''}|${who(p.person)}`;
 
 /**
  * תקופת חיוב → חודש (YYYY-MM), כי חיוב הוא חודשי: תאריך מלא, 03/2026, "מרץ 2026", "Mar-26".

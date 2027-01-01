@@ -87,11 +87,17 @@ function parseXml(bytes) {
   return parser.parseFromString(td.decode(bytes), 'application/xml');
 }
 
+/** אלמנטים לפי שם, בלי קשר לקידומת: קבצים ממערכות ‎.NET כותבים ‎<x:row> במקום ‎<row> */
+const tags = (node, name) => node.getElementsByTagNameNS('*', name);
+
 /* ---------- תאריכים ---------- */
 
 // תבניות מובנות: תאריך, ובנפרד שעה/משך (h:mm, [h]:mm:ss) — אלה שעות עבודה ולא תאריך
 const BUILTIN_DATE_FMTS = new Set([14, 15, 16, 17, 22, 27, 30, 36, 50, 57]);
 const BUILTIN_TIME_FMTS = new Set([18, 19, 20, 21, 45, 46, 47]);
+
+/** הפרש לוח השנה 1904 (קבצים ממק ישן) מהלוח הרגיל */
+const EPOCH_1904 = 1462;
 
 function serialToISO(serial) {
   if (!Number.isFinite(serial) || serial <= 0) return null;
@@ -121,12 +127,12 @@ function buildDateStyleMap(stylesDoc) {
   const dateStyles = new Map();
   if (!stylesDoc) return dateStyles;
   const custom = new Map();
-  for (const nf of stylesDoc.getElementsByTagName('numFmt')) {
+  for (const nf of tags(stylesDoc, 'numFmt')) {
     custom.set(nf.getAttribute('numFmtId'), formatKind(nf.getAttribute('formatCode')));
   }
-  const xfs = stylesDoc.getElementsByTagName('cellXfs')[0];
+  const xfs = tags(stylesDoc, 'cellXfs')[0];
   if (!xfs) return dateStyles;
-  const list = xfs.getElementsByTagName('xf');
+  const list = tags(xfs, 'xf');
   for (let i = 0; i < list.length; i++) {
     const id = list[i].getAttribute('numFmtId');
     if (id === null) continue;
@@ -147,27 +153,29 @@ function colToIndex(ref) {
   return n - 1;
 }
 
-function sheetToRows(doc, shared, dateStyles) {
+function sheetToRows(doc, shared, dateStyles, dateShift = 0) {
   const rows = [];
-  const rowEls = doc.getElementsByTagName('row');
+  const rowEls = tags(doc, 'row');
   for (let i = 0; i < rowEls.length; i++) {
     const rowEl = rowEls[i];
     const rowIdx = Number(rowEl.getAttribute('r') || rows.length + 1) - 1;
     const cells = [];
-    const cellEls = rowEl.getElementsByTagName('c');
+    const cellEls = tags(rowEl, 'c');
     for (let j = 0; j < cellEls.length; j++) {
       const c = cellEls[j];
-      const idx = colToIndex(c.getAttribute('r'));
+      // תא בלי כתובת יושב מיד אחרי התא שלפניו
+      const ref = c.getAttribute('r');
+      const idx = ref ? colToIndex(ref) : cells.length;
       const t = c.getAttribute('t');
       let value = null;
 
       if (t === 'inlineStr') {
-        const ts = c.getElementsByTagName('t');
+        const ts = tags(c, 't');
         let s = '';
         for (let k = 0; k < ts.length; k++) s += ts[k].textContent;
         value = s;
       } else {
-        const v = c.getElementsByTagName('v')[0];
+        const v = tags(c, 'v')[0];
         const raw = v ? v.textContent : null;
         if (raw === null || raw === '') value = null;
         else if (t === 's') value = shared[Number(raw)] ?? '';
@@ -181,7 +189,7 @@ function sheetToRows(doc, shared, dateStyles) {
           if (!Number.isFinite(n)) value = raw;
           // ערך קטן מיממה בתא שעוצב כתאריך הוא שעה בלבד
           else if (kind === 'time' || (kind === 'date' && n > 0 && n < 1)) value = dayFractionToHours(n);
-          else value = kind === 'date' ? (serialToISO(n) ?? n) : n;
+          else value = kind === 'date' ? (serialToISO(n + dateShift) ?? n) : n;
         }
       }
       cells[idx] = value;
@@ -193,8 +201,18 @@ function sheetToRows(doc, shared, dateStyles) {
   return rows;
 }
 
+/** טווחי תאים ממוזגים לאורך כמה שורות: [{ r1, r2, c }] (אינדקסים מ-0) */
+function verticalMerges(doc) {
+  const out = [];
+  for (const m of tags(doc, 'mergeCell')) {
+    const hit = /^([A-Z]+)(\d+):[A-Z]+(\d+)$/.exec(m.getAttribute('ref') || '');
+    if (hit && hit[3] !== hit[2]) out.push({ r1: Number(hit[2]) - 1, r2: Number(hit[3]) - 1, c: colToIndex(hit[1]) });
+  }
+  return out;
+}
+
 /**
- * קורא קובץ XLSX ומחזיר [{ name, rows }].
+ * קורא קובץ XLSX ומחזיר [{ name, rows, merges }].
  * rows = מערך שורות, כל שורה מערך ערכים (null לתא ריק).
  */
 export async function readWorkbook(file) {
@@ -206,13 +224,13 @@ export async function readWorkbook(file) {
   const ssBytes = files.get('xl/sharedStrings.xml');
   if (ssBytes) {
     const doc = parseXml(ssBytes);
-    const sis = doc.getElementsByTagName('si');
+    const sis = tags(doc, 'si');
     for (let i = 0; i < sis.length; i++) {
-      const ts = sis[i].getElementsByTagName('t');
+      const ts = tags(sis[i], 't');
       let s = '';
       for (let k = 0; k < ts.length; k++) {
         // דילוג על rPh (פונטיקה יפנית) — לא רלוונטי אך מזיק אם נכלל
-        if (ts[k].parentNode && ts[k].parentNode.nodeName === 'rPh') continue;
+        if (ts[k].parentNode && ts[k].parentNode.localName === 'rPh') continue;
         s += ts[k].textContent;
       }
       shared.push(s);
@@ -226,7 +244,7 @@ export async function readWorkbook(file) {
   const relBytes = files.get('xl/_rels/workbook.xml.rels');
   if (relBytes) {
     const doc = parseXml(relBytes);
-    for (const rel of doc.getElementsByTagName('Relationship')) {
+    for (const rel of tags(doc, 'Relationship')) {
       relMap.set(rel.getAttribute('Id'), rel.getAttribute('Target'));
     }
   }
@@ -235,8 +253,11 @@ export async function readWorkbook(file) {
   if (!wbBytes) throw new Error('לא נמצא גיליון בקובץ');
   const wbDoc = parseXml(wbBytes);
 
+  const pr = tags(wbDoc, 'workbookPr')[0];
+  const dateShift = ['1', 'true'].includes(pr?.getAttribute('date1904')) ? EPOCH_1904 : 0;
+
   const sheets = [];
-  const sheetEls = wbDoc.getElementsByTagName('sheet');
+  const sheetEls = tags(wbDoc, 'sheet');
   for (let i = 0; i < sheetEls.length; i++) {
     const el = sheetEls[i];
     const name = el.getAttribute('name') || `גיליון ${i + 1}`;
@@ -247,7 +268,8 @@ export async function readWorkbook(file) {
     const path = target.startsWith('xl/') ? target : `xl/${target}`;
     const bytes = files.get(path);
     if (!bytes) continue;
-    sheets.push({ name, rows: sheetToRows(parseXml(bytes), shared, dateStyles) });
+    const doc = parseXml(bytes);
+    sheets.push({ name, rows: sheetToRows(doc, shared, dateStyles, dateShift), merges: verticalMerges(doc) });
   }
   if (!sheets.length) throw new Error('לא נמצא גיליון קריא בקובץ');
   return sheets;

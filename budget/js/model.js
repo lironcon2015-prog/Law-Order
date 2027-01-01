@@ -418,6 +418,8 @@ export function normalizeProgress(p) {
     typedTotal: p?.typedTotal === null || p?.typedTotal === undefined || p?.typedTotal === '' ? legacyTotal : num(p.typedTotal),
     // cumulative — רשומה מדוח מצטבר: מכסה את כל מה שהיה בשורה עד התאריך שלה
     cumulative: !!p?.cumulative,
+    // noDate — בשורת הדוח לא היה תאריך ביצוע, ו-date הוא השלמה. null = רשומה ישנה, לא ידוע
+    noDate: typeof p?.noDate === 'boolean' ? p.noDate : null,
     createdAt: p?.createdAt || new Date().toISOString(),
   };
 }

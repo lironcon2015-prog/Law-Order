@@ -19,7 +19,7 @@ import { pdfToSheets, isPdf } from './pdf-table.js';
 import {
   detectHeaderRow, guessMapping, parseBudgetSheet, collectPeople,
   rowsToProgress, sheetBody, pickBestSheet, parseEmailList, pickContactSheet, rowsToContacts,
-  splitByMatter, matchMatterToDeal, parseMatterLabel, matchBudgetTeams,
+  splitByMatter, matchGroupToDeal, parseMatterLabel, fillMergedCells, hourSheets, combineSheets, identityAmong, matchBudgetTeams,
 } from './importer.js';
 
 /* ============================================================
@@ -2044,13 +2044,40 @@ function openAllocationModal(key) {
    ייבוא דוח שעות למעקב השוטף
    ============================================================ */
 
+/** גיליון לכל תיק: כשבגיליון עצמו לא מצוין תיק, ושמות הגיליונות הם של עסקאות שונות — קולטים את כולם יחד */
+function prefersCombined(sheets, index) {
+  const groupsOf = (i) => {
+    const { rows } = sheets[i];
+    const hr = Math.max(0, detectHeaderRow(rows));
+    return splitByMatter(rows, hr, guessMapping(rows[hr] || [])).groups;
+  };
+  if (groupsOf(index).length) return false;
+  const memory = store.getSetting('matterMap', {}) || {};
+  const all = groupsOf(sheets.length - 1);
+  const known = new Set(all.map((g) => matchGroupToDeal(g, store.cache.deals, memory)?.dealId).filter(Boolean));
+  return state.view === 'deal' ? known.size >= 2 : all.length >= 2;
+}
+
+/** גיליונות נוספים עם שורות שעות שאינם בגיליון שנבחר — השעות שלהם לא ייקלטו, וזה חייב להיאמר */
+function otherHourSheets({ sheets, sheetIndex }) {
+  const now = sheets[sheetIndex];
+  const inside = new Set(now.members || [sheetIndex]);
+  return hourSheets(sheets).filter((s) => !s.sheet.combined && !inside.has(s.index)).map((s) => s.sheet.name);
+}
+
 async function startProgressImport(file) {
   let sheets;
   try { sheets = await readAnyTable(file); }
   catch (err) { return ui.toast(err.message || 'קריאת הקובץ נכשלה', 'error'); }
 
   // בקובץ עם כמה טבלאות (שער חשבון, נספח הוצאות) נבחרת זו שנראית כמו דוח שעות
-  const sheetIndex = pickBestSheet(sheets);
+  fillMergedCells(sheets);
+  let sheetIndex = pickBestSheet(sheets);
+  const combined = combineSheets(sheets, sheetIndex);
+  if (combined) {
+    sheets.push(combined);
+    if (prefersCombined(sheets, sheetIndex)) sheetIndex = sheets.length - 1;
+  }
   const detected = detectHeaderRow(sheets[sheetIndex].rows);
   const headerRow = detected < 0 ? 0 : detected;
   const base = {
@@ -2069,13 +2096,13 @@ async function startProgressImport(file) {
   // דוח של תיק אחד בתוך עסקה: התיק שבדוח קובע — לא העסקה שבמקרה פתוחה על המסך
   if (split.groups.length === 1) {
     const g = split.groups[0];
-    const hit = matchMatterToDeal(g.label, store.cache.deals, store.getSetting('matterMap', {}) || {});
+    const hit = matchGroupToDeal(g, store.cache.deals, store.getSetting('matterMap', {}) || {});
     if (hit && hit.dealId !== state.dealId) {
       const here = store.getDeal(state.dealId)?.name || 'העסקה הפתוחה';
       const there = store.getDeal(hit.dealId)?.name || '';
       return startMultiImport(base, `הדוח הוא של תיק "${g.label}", שזוהה כעסקה "${there}" — לא "${here}" שפתוחה עכשיו. השעות ייקלטו לעסקה שבטבלה; אפשר לשנות לפני הקליטה.`);
     }
-    base.matter = { key: g.key, label: g.label, how: hit ? hit.how : '' };
+    base.matter = { key: g.memKey, label: g.label, how: hit ? hit.how : '' };
   }
   startSingleImport(base);
 }
@@ -2119,12 +2146,12 @@ function rebuildParts() {
     let target = old ? old.target : undefined;
     let how = old ? old.how : '';
     if (target === undefined) {
-      const hit = matchMatterToDeal(g.label, store.cache.deals, memory);
+      const hit = matchGroupToDeal(g, store.cache.deals, memory);
       target = hit?.dealId || '';
       how = hit?.how || '';
     }
     if (target && target !== 'skip' && !store.getDeal(target)) { target = ''; how = ''; }
-    return { key: g.key, label: g.label, rows: g.rows, hours: g.hours, target, how, ctx: old?.ctx || null, stats: old?.done ? old.stats : null, done: old?.done || false };
+    return { key: g.key, memKey: g.memKey, label: g.label, client: g.client, title: g.title, rows: g.rows, hours: g.hours, target, how, ctx: old?.ctx || null, stats: old?.done ? old.stats : null, done: old?.done || false };
   });
   for (const part of m.parts) preparePart(part);
 }
@@ -2150,6 +2177,9 @@ function preparePart(part, { autoAssign = false } = {}) {
   refreshPartStats(part);
 }
 
+/** כל התיקים שנקלטים לאותה עסקה מושווים יחד, ולכן שינוי באחד מחשב מחדש את כולם */
+const refreshParts = () => importCtx.parts.forEach(refreshPartStats);
+
 function refreshPartStats(part) {
   if (!part.ctx) { part.stats = null; return; }
   if (part.done) return;
@@ -2157,7 +2187,7 @@ function refreshPartStats(part) {
   Object.assign(part.ctx, { cumulative: m.cumulative, sourceKind: m.sourceKind, overlap: m.overlap });
   withPart(part, () => {
     const res = progressPreview();
-    const { list, replaces } = importPlan();
+    const { list, replaces, orphans } = importPlan();
     const people = importCtx.people || [];
     part.stats = {
       people: people.length,
@@ -2165,9 +2195,10 @@ function refreshPartStats(part) {
       records: list.length,
       hours: round2(list.reduce((sum, r) => sum + num(r.hours), 0)),
       duplicates: res.duplicates || 0,
+      charges: res.charges, absent: res.absent, orphans,
       replaced: replaces.length,
       dateOrder: res.dateOrder,
-      warnings: ui.importWarnings(res),
+      warnings: ui.importWarnings(res, m.overlap),
       noTeams: !(impSnap()?.teams.length),
     };
   });
@@ -2203,19 +2234,20 @@ function onMultiImportChange(node, kind) {
     part.target = node.value;
     part.how = node.value && node.value !== 'skip' ? 'manual' : '';
     preparePart(part);
+    refreshParts();
   } else if (kind === 'cumulative' || kind === 'sourceKind' || kind === 'overlap') {
     if (kind === 'cumulative') m.cumulative = node.value === '1';
     else if (kind === 'sourceKind') m.sourceKind = node.value === 'invoice' ? 'invoice' : 'import';
     else m.overlap = node.value;
-    for (const part of m.parts) refreshPartStats(part);
+    refreshParts();
   } else return;
   renderMultiImportModal();
 }
 
 /** הקמת עסקה חדשה לתיק שלא זוהה — מתוך מסך הדוח המצרפי, וחזרה אליו */
 function openMatterDealModal(part) {
-  const guess = parseMatterLabel(part.label);
-  const body = ui.renderMatterDealForm({ label: part.label, name: guess.name, code: guess.code });
+  const guess = parseMatterLabel(part.title || part.label);
+  const body = ui.renderMatterDealForm({ label: part.label, name: guess.name, code: guess.code, client: part.client });
   const save = btn('הקם ושייך', { primary: true, iconName: 'check' });
   save.addEventListener('click', async () => {
     const f = formValues(body);
@@ -2227,6 +2259,7 @@ function openMatterDealModal(part) {
     part.target = deal.id;
     part.how = 'new';
     preparePart(part, { autoAssign: true });
+    refreshParts();
     ui.toast(`העסקה "${name}" הוקמה`);
     renderMultiImportModal();
     render();
@@ -2269,7 +2302,7 @@ function renderMultiImportModal() {
     sheets: m.sheets, sheetIndex: m.sheetIndex, header, mapping: m.mapping,
     matterMode: m.matterMode, splitMode: m.splitMode, parts: m.parts, unassigned: m.unassigned,
     deals: store.cache.deals, cumulative: m.cumulative, sourceKind: m.sourceKind, overlap: m.overlap,
-    message: m.notice || '',
+    message: m.notice || '', otherSheets: otherHourSheets(m),
   });
   const ready = m.parts.filter((p) => p.ctx && !p.done && p.stats?.records);
   const deals = new Set(ready.map((p) => p.target)).size;
@@ -2280,25 +2313,34 @@ function renderMultiImportModal() {
     if (!ready.length) return ui.toast('אין תיק עם שורות לקליטה — שייך תיקים לעסקאות', 'error');
     // קליטה חלקית דורשת לחיצה שנייה — כדי שתיק או אדם שלא שויכו לא ייעלמו בשקט
     const open = m.parts.filter((p) => !p.target).length;
-    const lost = m.parts.reduce((sum, p) => sum + (p.stats?.missing || 0), 0);
-    if ((open || lost) && !m.confirmedPartial) {
+    const sumOf = (f) => ready.reduce((sum, p) => sum + f(p.stats), 0);
+    const lost = m.parts.reduce((sum, p) => sum + (p.done ? 0 : p.stats?.missing || 0), 0);
+    const nameless = sumOf((st) => st.charges.nameless.rows);
+    const changed = m.cumulative || m.overlap !== 'skip' ? 0 : sumOf((st) => st.charges.changed.rows);
+    const gaps = [
+      open ? `${open} תיקים ללא עסקה` : '', lost ? `${lost} אנשים ללא שיוך` : '',
+      m.unassigned.rows ? `${m.unassigned.rows} שורות בלי תיק` : '', nameless ? `${nameless} שורות בלי שם` : '',
+      changed ? `${changed} שורות ששעותיהן שונות ממה שדווח` : '',
+    ].filter(Boolean);
+    if (gaps.length && !m.confirmedPartial) {
       m.confirmedPartial = true;
-      return ui.toast(`${[open ? `${open} תיקים ללא עסקה` : '', lost ? `${lost} אנשים ללא שיוך` : ''].filter(Boolean).join(' ו-')} — השעות שלהם לא ייקלטו. לחץ שוב כדי לקלוט בכל זאת`, 'error');
+      return ui.toast(`לא ייקלטו: ${gaps.join(', ')}. לחץ שוב כדי לקלוט את השאר`, 'error');
     }
     const remember = els.modalBody.querySelector('[data-imp="rememberPeople"]')?.checked ?? true;
     save.disabled = true;
-    let added = 0, orphans = 0, dupes = 0, replaced = 0;
+    let added = 0, orphans = 0, dupes = 0, replaced = 0, held = 0;
+    // ההשוואה נקבעת לכל התיקים לפני השמירה הראשונה: תיק שכבר נשמר לא משנה את התוצאה של הבא אחריו
+    refreshParts();
     const notes = new Set();
     const failed = [];
     for (const part of ready) {
       // כל תיק נקלט בפני עצמו: תקלה באחד לא עוצרת את האחרים, ומה שנקלט לא נקלט שוב בניסיון חוזר
       try {
-        refreshPartStats(part);
         importCtx = part.ctx;
         part.ctx.saveFile = await matterFile(m, part);
         const res = await commitProgressImport({ remember });
         part.done = true;
-        added += res.added; orphans += res.orphans; dupes += res.skippedDupes; replaced += res.replaced;
+        added += res.added; orphans += res.orphans; dupes += res.skippedDupes; held += res.held; replaced += res.replaced;
         res.notes.forEach((n) => notes.add(n));
       } catch (err) {
         console.error('קליטת תיק נכשלה', part.label, err);
@@ -2307,7 +2349,7 @@ function renderMultiImportModal() {
     }
     // שיוך תיק→עסקה נזכר: בדוח הבא אותו שם תיק יזוהה לבד
     const map = { ...(store.getSetting('matterMap', {}) || {}) };
-    for (const part of m.parts) if (part.ctx) map[part.key] = part.target;
+    for (const part of m.parts) if (part.ctx) map[part.memKey] = part.target;
     await store.setSetting('matterMap', map).catch((err) => console.error('שיוך התיקים לא נשמר', err));
     if (failed.length) {
       const ok = ready.length - failed.length;
@@ -2319,6 +2361,7 @@ function renderMultiImportModal() {
     const extra = [
       orphans ? `${orphans} ללא שיוך` : '',
       dupes ? `${dupes} כפילויות דולגו` : '',
+      held ? `${held} שורות ששעותיהן השתנו לא עודכנו` : '',
       replaced ? `${replaced} דיווחים קודמים הוחלפו` : '',
       m.unassigned.rows ? `${m.unassigned.rows} שורות בלי תיק לא נקלטו` : '',
       ...notes,
@@ -2342,6 +2385,9 @@ function renderMultiImportModal() {
 
 /** מה מונע את קליטת הדוח המצרפי — מוצג ליד הכפתור. ready — התיקים שיש בהם מה לקלוט */
 function multiBlocker(m, ready) {
+  if (!ready.length && !m.cumulative && m.overlap === 'skip' && m.parts.some((p) => !p.done && p.stats?.charges.changed.rows)) {
+    return blockNote('אין בדוח חיובים חדשים, אבל יש חיובים ששעותיהם השתנו.', updateFix(renderMultiImportModal, refreshParts));
+  }
   if (!ready.length && m.parts.some((p) => p.stats?.duplicates)) {
     return blockNote('כל השורות שבדוח כבר דווחו, ולכן אין מה לקלוט. דוח מתוקן לאותה תקופה? בחר "החלף" בשדה "שורות שכבר דווחו בעבר".');
   }
@@ -2491,6 +2537,13 @@ function assignPeopleToTeam(teamId, { onlyMissing = false } = {}) {
   }
 }
 
+/** כפתור "עדכן" ליד הודעת חסימה: עובר למצב שבו חיוב ששעותיו השתנו מחליף את הקודם */
+function updateFix(rerender, recalc = () => {}) {
+  const fix = btn('עדכן את השעות לפי הקובץ');
+  fix.addEventListener('click', () => { importCtx.overlap = 'update'; markImportTouched(); recalc(); rerender(); });
+  return fix;
+}
+
 /** דיווחי העסקה שמולם נבדק הקובץ — בלי מה שכבר נקלט מאותו דוח מצרפי (שני תיקים יכולים להיקלט לאותה עסקה) */
 function priorProgress() {
   const own = new Set((importCtx.parent?.parts || []).map((p) => p.ctx?.batchId).filter(Boolean));
@@ -2500,7 +2553,14 @@ function priorProgress() {
 function progressPreview() {
   const { mapping, cumulative, peopleAlloc, file } = importCtx;
   const source = importCtx.sourceKind || 'import';
-  const who = store.personKeyer();
+  // כל התיקים בקובץ שנקלטים לאותה עסקה — ההשוואה מול הקיים נעשית עליהם יחד
+  const { part, parent } = importCtx;
+  const siblings = part ? parent.parts.filter((p) => p.target === part.target).flatMap((p) => p.rows) : null;
+  const names = mapping.personName === undefined ? [] : (siblings || impRows()).map((r) => r[mapping.personName]);
+  const who = identityAmong([
+    ...names, ...priorProgress().map((p) => p.person), ...(impSnap()?.teams || []).flatMap((t) => t.lines.map((l) => l.personName)),
+  ], store.personKeyer());
+  importCtx.who = who;
   // דוח מצטבר: ההפרש נמדד מול מה שנספר לאותו אדם באותה שורה מקבצים קודמים. הזנה ידנית אינה
   // חלק מהבסיס — הדוח מחליף אותה
   const live = cumulative ? store.snapshotOf(impDealId()).execution.filter((r) => !r.superseded) : [];
@@ -2517,7 +2577,8 @@ function progressPreview() {
     pct: sp.pct,
   }));
   const res = rowsToProgress(impRows(), mapping, {
-    dealId: impDealId(), resolve, cumulative, source, who,
+    dealId: impDealId(), resolve, cumulative, source, who, siblings,
+    elsewhere: (lineIds, person) => sumOf(live.filter((r) => r.source !== 'manual' && !lineIds.includes(r.lineId) && who(r.person) === who(person))),
     currentFor: (lineId, person) => sumOf(onLine(lineId, person, false)),
     manualFor: (lineId, person) => sumOf(onLine(lineId, person, true)),
     // כפילות היא מסמך מאותו סוג. בין הסוגים אין כפילות אלא החלפה: דוח מחליף הזנה ידנית, וחשבון מחליף דוח
@@ -2534,13 +2595,19 @@ function progressPreview() {
 function importPlan() {
   const { records = [], cumulative, overlap = 'skip' } = importCtx;
   const assigned = records.filter((r) => r.lineId || r.teamId);
-  const list = !cumulative && overlap === 'skip' ? assigned.filter((r) => !r.duplicate) : assigned;
-  const prior = new Set(priorProgress());
+  const mode = cumulative ? 'add' : overlap;
+  // skip — רק חדשים · update — גם מה ששעותיו השתנו, במקום הקודם · replace — כל הקובץ במקום הקודם · add — הכל
+  const list = assigned.filter((r) => (mode === 'skip' ? !r.duplicate && !r.changed : mode === 'update' ? !r.duplicate : true));
+  const prior = priorProgress();
+  const pool = new Set(prior);
+  const outdated = new Set(list.filter((r) => r.changed).flatMap((r) => r.matchIds));
   return {
     assigned, list,
     orphans: records.length - assigned.length,
-    skippedDupes: assigned.length - list.length,
-    replaces: !cumulative && overlap === 'replace' ? store.replacedByImport(impDealId(), list).filter((p) => prior.has(p)) : [],
+    skippedDupes: mode === 'skip' || mode === 'update' ? assigned.filter((r) => r.duplicate).length : 0,
+    held: mode === 'skip' ? assigned.filter((r) => r.changed).length : 0,
+    replaces: mode === 'update' ? prior.filter((p) => outdated.has(p.id))
+      : mode === 'replace' ? store.replacedByImport(impDealId(), list, importCtx.who).filter((p) => pool.has(p)) : [],
   };
 }
 
@@ -2551,9 +2618,9 @@ function importPlan() {
 async function commitProgressImport({ remember = true } = {}) {
   const dealId = impDealId();
   const step = (name) => { importCtx.step = name; };
-  const { list, orphans, skippedDupes, replaces } = importPlan();
+  const { list, orphans, skippedDupes, held, replaces } = importPlan();
   const notes = [];
-  if (!list.length) return { added: 0, orphans, skippedDupes, replaced: 0, notes };
+  if (!list.length) return { added: 0, orphans, skippedDupes, held, replaced: 0, notes };
 
   // 1) הנתונים עצמם — ראשונים. כל השאר (זיכרון שיוכים, עותק הקובץ) משני להם,
   //    ואסור שתקלה או המתנה שם (למשל בקשת הרשאה לתיקייה) תעכב את הקליטה.
@@ -2596,7 +2663,7 @@ async function commitProgressImport({ remember = true } = {}) {
   step('');
   if (doc?.pending) notes.push('שמירת עותק הקובץ בתיקייה עדיין מתבצעת (ייתכן שהדפדפן מבקש אישור גישה)');
   else if (doc?.fallbackReason) notes.push(`קובץ הדוח: ${doc.fallbackReason}`);
-  return { added: list.length, orphans, skippedDupes, replaced: replaces.length, notes };
+  return { added: list.length, orphans, skippedDupes, held, replaced: replaces.length, notes };
 }
 
 /**
@@ -2605,7 +2672,7 @@ async function commitProgressImport({ remember = true } = {}) {
  */
 function importBlocker(res) {
   const records = res.records || [];
-  const { assigned, list } = importPlan();
+  const { assigned, list, held } = importPlan();
   if (list.length) return null;
 
   let text, fix = null;
@@ -2616,8 +2683,11 @@ function importBlocker(res) {
   } else if (!assigned.length) {
     const n = (importCtx.people || []).length;
     text = `${n === 1 ? 'האדם שבדוח לא שויך' : `אף אחד מ-${n} האנשים שבדוח לא שויך`} לשורת תקציב — שייך בסעיף "שיוך לשורות התקציב" (או "שיוך מהיר של כולם לצוות").`;
+  } else if (held) {
+    text = 'אין בדוח חיובים חדשים, אבל יש חיובים ששעותיהם השתנו.';
+    fix = updateFix(renderProgressImportModal);
   } else {
-    text = `כל ${assigned.length} השורות כבר דווחו בעבר (אותו אדם, תאריך ושורת תקציב), ולכן ידולגו.`;
+    text = `כל ${assigned.length} השורות כבר דווחו בעבר (אותו אדם, תאריך ושעות), ולכן ידולגו.`;
     fix = btn('החלף את הדיווחים הקודמים');
     fix.title = 'מה שיובא קודם לאותם אנשים ולאותה תקופה, מאותו סוג מסמך, יוחלף בתוכן הקובץ הזה';
     fix.addEventListener('click', () => { importCtx.overlap = 'replace'; markImportTouched(); renderProgressImportModal(); });
@@ -2644,6 +2714,7 @@ function renderProgressImportModal() {
     billedPeriods: res.billPeriods.filter((b) => billed.has(b)),
     peopleMatch: importCtx.peopleMatch || {},
     sub: !!sub,
+    otherSheets: sub ? [] : otherHourSheets(importCtx),
     matter: sub ? null : importCtx.matter || null, dealName: snap.deal.name,
   });
 
@@ -2694,6 +2765,7 @@ function renderProgressImportModal() {
     const extra = [
       res2.orphans ? `${res2.orphans} ללא שיוך` : '',
       res2.skippedDupes ? `${res2.skippedDupes} כפילויות דולגו` : '',
+      res2.held ? `${res2.held} שורות ששעותיהן השתנו לא עודכנו` : '',
       res2.replaced ? `${res2.replaced} דיווחים קודמים הוחלפו` : '',
       ...res2.notes,
     ].filter(Boolean).join(' · ');

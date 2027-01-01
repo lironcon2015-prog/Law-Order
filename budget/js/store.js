@@ -523,13 +523,15 @@ export async function deleteProgress(id) {
 /**
  * מה שדוח מתוקן מחליף: דיווחים **מאותו סוג מקור** (דוח שעות או חשבון), של האנשים שמופיעים בקובץ החדש
  * ושל התקופה שלו. הזנות ידניות, הסוג האחר ואנשים שאינם בקובץ לא נוגעים בהם.
+ * מה שזוהה בהשוואה כאותו חיוב (`matchIds`) מוחלף תמיד, גם כשהקבצים מתארים את התקופה אחרת.
  * @param records הרשומות החדשות (rowsToProgress)
+ * @param keyOf זהות האדם — כולל כתיב מקוצר, כמו בהשוואה
  */
-export function replacedByImport(dealId, records) {
+export function replacedByImport(dealId, records, keyOf = personKeyer()) {
   const list = records || [];
   if (!list.length) return [];
-  const keyOf = personKeyer();
   const { source } = list[0];
+  const matched = new Set(list.flatMap((r) => r.matchIds || []));
   // תקופת חיוב מזהה דיווח כשהיא קיימת; בלעדיה — טווח התאריכים של אותו אדם בקובץ
   const periods = new Set(list.filter((r) => r.billPeriod).map((r) => `${keyOf(r.person)}|${r.billPeriod}`));
   const ranges = new Map();
@@ -543,6 +545,7 @@ export function replacedByImport(dealId, records) {
   }
   return cache.progress.filter((p) => {
     if (p.dealId !== dealId || p.source !== source || !isImported(p)) return false;
+    if (matched.has(p.id)) return true;
     const key = keyOf(p.person);
     if (p.billPeriod && periods.has(`${key}|${p.billPeriod}`)) return true;
     const g = ranges.get(key);
@@ -903,7 +906,7 @@ export async function reallocatePerson({ dealId, key, splits, scope = 'all' }) {
         hours: parts[i], source: rep.source, fileName: rep.fileName,
         fileId: rep.fileId, batchId: rep.batchId,
         // מועד הרישום ואופן ההזנה קובעים מה מחליף מה — חלוקה מחדש אינה דיווח חדש
-        createdAt: rep.createdAt, onTop: rep.onTop, cumulative: rep.cumulative,
+        createdAt: rep.createdAt, onTop: rep.onTop, cumulative: rep.cumulative, noDate: rep.noDate,
         allocGroupId: gid, allocPct: round2((num(t.pct) / total) * 100), sourceHours: base,
         note: targets.length > 1
           ? `אלוקציה ${round2((num(t.pct) / total) * 100)}% מתוך ${base} שעות`

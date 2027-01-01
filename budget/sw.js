@@ -2,7 +2,7 @@
 // app-shell = network-first (פרסומים נכנסים לתוקף מיד), פונטים/אייקונים = cache-first.
 // offline עובד מלא: ה-shell כאן במטמון, הנתונים ב-IndexedDB ובתיקיית העבודה.
 
-const CACHE = 'lexbudget-v50';
+const CACHE = 'lexbudget-v51';
 
 const ASSETS = [
   './',
